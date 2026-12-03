@@ -189,6 +189,7 @@ def val_map(
     soccernet_path: str | None = None,
     run_soccernet_challenge_map: bool = False,
     soccernet_challenge_metric: str = "at1",
+    num_workers: int = 0,
 ) -> ValMapMetrics:
     """Score all validation clips and compute ``map_mine``; optionally SoccerNet challenge mAP.
 
@@ -211,12 +212,16 @@ def val_map(
     with torch.no_grad():
         for vid_id, (video_record, clips) in by_video.items():
             dataset = CustomTDeedDataset(clips, displacement_radius=0)
-            loader = DataLoader(
-                dataset,
-                batch_size=val_batch_size,
-                shuffle=False,
-                pin_memory=device == "cuda",
-            )
+            loader_kwargs: dict = {
+                "batch_size": val_batch_size,
+                "shuffle": False,
+                "pin_memory": device == "cuda",
+                "num_workers": max(0, num_workers),
+            }
+            if loader_kwargs["num_workers"] > 0:
+                loader_kwargs["persistent_workers"] = True
+                loader_kwargs["prefetch_factor"] = 2
+            loader = DataLoader(dataset, **loader_kwargs)
             if dudek_style_scoring:
                 full_scores = dudek_style_scores_matrix(
                     model,
@@ -227,6 +232,7 @@ def val_map(
                 )
             else:
                 full_scores = score_video(model, clips, loader, device=device)
+            del loader
             num_frames = full_scores.shape[0]
 
             scores_fg = full_scores[:, 1:]

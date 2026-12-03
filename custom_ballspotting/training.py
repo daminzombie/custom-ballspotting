@@ -22,6 +22,7 @@ from custom_ballspotting.checkpoints import (
     render_checkpoint_path,
     write_checkpoint_metadata,
 )
+from custom_ballspotting.augmentations import augment_with_camera_movement, crop_video
 from custom_ballspotting.data import (
     CustomTDeedDataset,
     VideoClip,
@@ -104,6 +105,9 @@ class TrainConfig:
     # With a TTY, a tqdm bar is used instead. Effective plain interval is at least this
     # and at least max(1, min(256, batches // 50)).
     log_every_steps: int = 1
+    #: DataLoader processes that decode the next clips while the GPU runs the step.
+    #: ``0`` decodes on the training process, which leaves the GPU idle between steps.
+    num_workers: int = 4
     # Print detailed timing for the first N train batches. This synchronizes CUDA
     # around timed sections, so keep it off except when diagnosing throughput.
     train_profile_steps: int = 0
@@ -136,15 +140,15 @@ def train_model(
     else:
         train_clips = clips
         val_clips = []
+    # Clips stay on the CPU so DataLoader workers can decode the next batch
+    # while the GPU runs this one. Camera move and crop run on the GPU in
+    # ``run_epoch`` after the host-to-device copy.
     train_dataset = CustomTDeedDataset(
         train_clips,
         displacement_radius=config.displacement_radius,
         flip_proba=config.flip_proba,
-        camera_move_proba=config.camera_move_proba,
-        crop_proba=config.crop_proba,
         even_choice_proba=config.even_choice_proba,
         enforced_epoch_size=config.enforce_train_epoch_size,
-        device=config.device if device_type == "cuda" else None,
         profile_items=min(config.train_profile_steps * config.train_batch_size, 16),
     )
     val_dataset = (
@@ -152,7 +156,6 @@ def train_model(
             val_clips,
             displacement_radius=config.displacement_radius,
             enforced_epoch_size=config.enforce_val_epoch_size,
-            device=config.device if device_type == "cuda" else None,
         )
         if config.run_validation and val_clips
         else None
@@ -179,21 +182,21 @@ def train_model(
     )
     scaler = torch.amp.GradScaler("cuda") if device_type == "cuda" else None
     use_cuda = device_type == "cuda"
-    # When using CUDA, datasets already return CUDA tensors to match dudek's
-    # train-challenge input path. Pinned memory only applies to CPU tensors.
-    pin_memory = use_cuda and train_dataset.device is None
-    train_loader = DataLoader(
+    num_workers = max(0, int(config.num_workers))
+    train_loader = _build_loader(
         train_dataset,
         batch_size=config.train_batch_size,
         shuffle=True,
-        pin_memory=pin_memory,
+        num_workers=num_workers,
+        pin_memory=use_cuda,
     )
     val_loader = (
-        DataLoader(
+        _build_loader(
             val_dataset,
             batch_size=config.val_batch_size,
             shuffle=False,
-            pin_memory=pin_memory,
+            num_workers=num_workers,
+            pin_memory=use_cuda,
         )
         if val_dataset is not None
         else None
@@ -246,6 +249,7 @@ def train_model(
         f"train_steps_per_epoch={len(train_loader)} "
         f"val_steps_per_epoch={len(val_loader) if val_loader is not None else 0} "
         f"eval_metric={config.eval_metric} map_start_epoch={config.map_start_epoch} "
+        f"num_workers={num_workers} "
         f"log_every_steps={config.log_every_steps} epoch_summary={epoch_summary_path}",
         flush=True,
     )
@@ -276,6 +280,8 @@ def train_model(
                 writer=writer,
                 log_every_steps=config.log_every_steps,
                 profile_steps=config.train_profile_steps,
+                camera_move_proba=config.camera_move_proba,
+                crop_proba=config.crop_proba,
             )
             train_wall_s = time.perf_counter() - train_wall_start
             val_wall_s = 0.0
@@ -329,6 +335,7 @@ def train_model(
                     soccernet_path=config.soccernet_path,
                     run_soccernet_challenge_map=config.val_run_soccernet_challenge_map,
                     soccernet_challenge_metric=config.soccernet_challenge_metric,
+                    num_workers=num_workers,
                 )
                 val_map_wall_s = time.perf_counter() - map_wall_start
                 epoch_map = metrics.map_mine
@@ -523,6 +530,49 @@ def train_from_dataset(
     )
 
 
+def _build_loader(
+    dataset,
+    *,
+    batch_size: int,
+    shuffle: bool,
+    num_workers: int,
+    pin_memory: bool,
+) -> DataLoader:
+    kwargs: dict = {
+        "batch_size": batch_size,
+        "shuffle": shuffle,
+        "num_workers": num_workers,
+        "pin_memory": pin_memory,
+    }
+    if num_workers > 0:
+        kwargs["persistent_workers"] = True
+        kwargs["prefetch_factor"] = 2
+    return DataLoader(dataset, **kwargs)
+
+
+def _spatial_augment(
+    clip_tensor: torch.Tensor,
+    *,
+    camera_move_proba: float,
+    crop_proba: float,
+) -> torch.Tensor:
+    """Camera move and crop on the GPU, one clip at a time. Input stays 0–255."""
+    if camera_move_proba <= 0 and crop_proba <= 0:
+        return clip_tensor
+    clips = []
+    for clip in clip_tensor:
+        if camera_move_proba > 0 and random.random() < camera_move_proba:
+            clip = augment_with_camera_movement(clip)
+        if crop_proba > 0 and random.random() < crop_proba:
+            clip = crop_video(
+                clip,
+                crop_size_h=int(clip.shape[-2] * 0.9),
+                crop_size_w=int(clip.shape[-1] * 0.9),
+            )
+        clips.append(clip)
+    return torch.stack(clips, dim=0)
+
+
 def run_epoch(
     model,
     loader,
@@ -538,6 +588,8 @@ def run_epoch(
     writer: SummaryWriter | None = None,
     log_every_steps: int = 1,
     profile_steps: int = 0,
+    camera_move_proba: float = 0.0,
+    crop_proba: float = 0.0,
 ):
     training = optimizer is not None
     device_type = _device_type(device)
@@ -590,6 +642,12 @@ def run_epoch(
                 action_label_ids = action_label_ids.to(device, non_blocking=use_cuda)
             if displacement.device.type != device_type:
                 displacement = displacement.to(device, non_blocking=use_cuda)
+            if training:
+                clip_tensor = _spatial_augment(
+                    clip_tensor,
+                    camera_move_proba=camera_move_proba,
+                    crop_proba=crop_proba,
+                )
             clip_tensor = clip_tensor.float()
             action_label_ids = action_label_ids.long()
             displacement = displacement.float()
@@ -607,14 +665,6 @@ def run_epoch(
                 displ_loss = F.mse_loss(outputs["displacement"], displacement)
                 loss = 1.5 * cls_loss + displ_loss
             _sync_if_profile()
-            scalar_start_t = time.perf_counter()
-            loss_value = float(loss.detach().cpu())
-            cls_loss_value = float(cls_loss.detach().cpu())
-            displ_loss_value = float(displ_loss.detach().cpu())
-            scalar_end_t = time.perf_counter()
-            total_loss += loss_value
-            steps_done = batch_idx + 1
-            running_loss = total_loss / steps_done
             backward_start_t = time.perf_counter()
             if training:
                 backward_only = (batch_idx + 1) % acc_grad_iter != 0
@@ -633,6 +683,15 @@ def run_epoch(
                         scheduler.step()
             _sync_if_profile()
             backward_end_t = time.perf_counter()
+            # Read the scalar after backward is queued. Doing it before stalls the GPU.
+            scalar_start_t = time.perf_counter()
+            loss_value = float(loss.detach())
+            cls_loss_value = float(cls_loss.detach())
+            displ_loss_value = float(displ_loss.detach())
+            scalar_end_t = time.perf_counter()
+            total_loss += loss_value
+            steps_done = batch_idx + 1
+            running_loss = total_loss / steps_done
             lr_now = optimizer.param_groups[0]["lr"] if optimizer is not None else None
             log_start_t = time.perf_counter()
             if writer is not None:
@@ -673,7 +732,7 @@ def run_epoch(
                     f"device={clip_tensor.device} "
                     f"data_wait_s={data_wait_s:.4f} "
                     f"move_s={forward_start_t - move_start_t:.4f} "
-                    f"forward_loss_s={scalar_start_t - forward_start_t:.4f} "
+                    f"forward_loss_s={backward_start_t - forward_start_t:.4f} "
                     f"scalar_sync_s={scalar_end_t - scalar_start_t:.4f} "
                     f"backward_optim_s={backward_end_t - backward_start_t:.4f} "
                     f"tb_log_s={log_end_t - log_start_t:.4f} "

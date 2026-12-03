@@ -341,7 +341,7 @@ class CustomTDeedDataset(Dataset):
         self.even_choice_proba = even_choice_proba
         self.enforced_epoch_size = enforced_epoch_size
         self.device = device
-        self._image_executor = ThreadPoolExecutor()
+        self._image_executor = ThreadPoolExecutor(max_workers=8)
         self.profile_items = profile_items
         self._profile_seen = 0
         self.clip_ids_by_label: dict[Action, list[int]] = {action: [] for action in Action}
@@ -363,7 +363,7 @@ class CustomTDeedDataset(Dataset):
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        self._image_executor = ThreadPoolExecutor()
+        self._image_executor = ThreadPoolExecutor(max_workers=8)
 
     def __len__(self):
         return self.enforced_epoch_size or len(self.clips)
