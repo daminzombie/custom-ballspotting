@@ -1,9 +1,12 @@
+import csv
 import inspect
 import json
 import logging
 import math
 import os
 import sys
+import zipfile
+from xml.sax.saxutils import escape as _xml_escape
 
 import numpy as np
 import torch
@@ -226,6 +229,8 @@ def infer_video(
     model: "CustomTDeedModule | None" = None,
     num_workers: int = 0,
     frame_write_workers: int = 8,
+    frame_confidence_path: str | None = None,
+    write_frame_confidences: bool | None = None,
 ) -> dict:
     """Run ball-action spotting inference on a video and return predictions.
 
@@ -241,6 +246,13 @@ def infer_video(
     output_path:
         If provided, write the result JSON to this path. If ``None`` (default),
         skip the file write and only return the dict. Useful for API servers.
+    frame_confidence_path:
+        Where to write the per-frame confidence table (CSV, one row per frame).
+        When omitted and ``output_path`` is set, a sibling ``*.frame_confidences.csv``
+        is used. A ``.json`` suffix is rewritten to ``.csv``.
+    write_frame_confidences:
+        Set ``False`` to skip that file. ``None`` writes it whenever a destination
+        path is available (explicit ``frame_confidence_path`` or ``output_path``).
     model:
         A pre-loaded, warmed-up ``CustomTDeedModule`` already on the target device.
         When given, model loading is skipped entirely — essential for hot-model
@@ -341,25 +353,376 @@ def infer_video(
         displacements=displacements if p["use_displacement_refinement"] else None,
         displacement_max_frames=p["displacement_max_frames"],
     )
+    spotted_count = len(predictions)
+    predictions = reject_background_dominated_spots(
+        predictions,
+        action_scores,
+        fps_infer,
+    )
     result = {
         "video_path": video.video_path,
         "fps": fps_infer,
         "predictions": predictions,
+        "rejected_by_background": spotted_count - len(predictions),
     }
+    confidence_path = resolve_frame_confidence_path(
+        output_path,
+        frame_confidence_path,
+        write_frame_confidences,
+    )
 
     if output_path is not None:
-        out_parent = os.path.dirname(os.path.abspath(output_path))
-        if out_parent:
-            os.makedirs(out_parent, exist_ok=True)
-        with open(output_path, "w") as f:
-            json.dump(result, f, indent=2)
+        _write_json(output_path, result)
+    if confidence_path is not None:
+        frame_confidences = frame_confidence_distribution(
+            action_scores,
+            fps=fps_infer,
+            team_scores=team_scores,
+            video_path=video.video_path,
+        )
+        xlsx_path = _write_frame_confidence_csv(
+            confidence_path,
+            frame_confidences,
+            predictions,
+        )
+        result["frame_confidence_path"] = confidence_path
+        result["frame_confidence_xlsx_path"] = xlsx_path
+
+    if output_path is not None:
+        print(f"Saved {len(predictions)} predictions to {output_path}")
+        if confidence_path is not None:
+            print(f"Saved per-frame action confidences to {confidence_path}")
+            print(f"Saved highlighted confidence table to {result['frame_confidence_xlsx_path']}")
+        rejected = spotted_count - len(predictions)
+        if rejected:
+            print(
+                f"Rejected {rejected} spots where background was above 0.53 "
+                "and more than 0.15 above the spotted action"
+            )
+        _open_spotting_viewer(output_path)
 
     return result
+
+
+def _open_spotting_viewer(predictions_path: str) -> None:
+    """Open the action-spotting viewer on the file just written."""
+    from custom_ballspotting.viewer import serve_predictions
+
+    for port in range(8765, 8770):
+        try:
+            serve_predictions(predictions_path, port=port)
+            return
+        except OSError:
+            continue
+    print("Action spotting viewer could not bind a local port")
 
 
 def infer_video_param_names() -> frozenset[str]:
     """Parameter names accepted by :func:`infer_video` (for CLI / config filtering)."""
     return frozenset(inspect.signature(infer_video).parameters)
+
+
+def resolve_frame_confidence_path(
+    output_path: str | None,
+    frame_confidence_path: str | None,
+    write_frame_confidences: bool | None,
+) -> str | None:
+    """Pick the CSV path for per-frame confidences, or ``None`` to skip the write."""
+    if write_frame_confidences is False:
+        return None
+    if frame_confidence_path:
+        return _csv_confidence_path(frame_confidence_path)
+    if output_path is None:
+        return None
+    root, ext = os.path.splitext(output_path)
+    if ext.lower() == ".json":
+        return root + ".frame_confidences.csv"
+    return output_path + ".frame_confidences.csv"
+
+
+def frame_confidence_distribution(
+    action_scores: np.ndarray,
+    *,
+    fps: float,
+    team_scores: np.ndarray | None = None,
+    video_path: str | None = None,
+    scored_frames: np.ndarray | None = None,
+) -> dict:
+    """Per-frame action confidence for every action, aligned like prediction JSON.
+
+    ``action_scores`` is the dense matrix from :func:`score_video`: one row per
+    original video frame, column 0 background, then one column per :class:`Action`.
+    Frames that were never scored (stride gaps, clip padding) are omitted.
+    ``positions`` are milliseconds from the start of the video, same as prediction
+    ``position``. ``confidence`` and ``team_confidences`` use the same names as
+    each prediction record, but the values are the full time series.
+    """
+    if scored_frames is None:
+        scored_frames = np.flatnonzero(action_scores.sum(axis=1) > 1e-6)
+    else:
+        scored_frames = np.asarray(scored_frames, dtype=np.int64)
+
+    frames = [int(idx) for idx in scored_frames]
+    positions = [int(idx / fps * 1000) for idx in frames]
+    confidence: dict[str, list[float]] = {
+        "background": [_json_float(value) for value in action_scores[scored_frames, 0]],
+    }
+    team_confidences: dict[str, dict[str, list[float]]] = {}
+    for action_idx, action in enumerate(Action):
+        values = action_scores[scored_frames, action_idx + 1]
+        confidence[action.value] = [_json_float(value) for value in values]
+        if team_scores is not None:
+            team_confidences[action.value] = {
+                "left": [_json_float(value) for value in team_scores[scored_frames, action_idx, 0]],
+                "right": [_json_float(value) for value in team_scores[scored_frames, action_idx, 1]],
+            }
+
+    distribution: dict = {
+        "fps": float(fps),
+        "frames": frames,
+        "positions": positions,
+        "confidence": confidence,
+    }
+    if video_path is not None:
+        distribution = {"video_path": video_path, **distribution}
+    if team_confidences:
+        distribution["team_confidences"] = team_confidences
+    return distribution
+
+
+def _json_float(value: float) -> float:
+    return round(float(value), 6)
+
+
+def _write_json(path: str, payload: dict) -> None:
+    out_parent = os.path.dirname(os.path.abspath(path))
+    if out_parent:
+        os.makedirs(out_parent, exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(payload, f, indent=2)
+
+
+def _csv_confidence_path(path: str) -> str:
+    root, ext = os.path.splitext(path)
+    if ext.lower() == ".json":
+        return root + ".csv"
+    if ext.lower() != ".csv":
+        return path + ".csv"
+    return path
+
+
+def _write_frame_confidence_csv(
+    path: str,
+    distribution: dict,
+    predictions: list[dict] | None = None,
+) -> str:
+    """Write one row per scored frame, plus an .xlsx copy with spotted cells filled.
+
+    Each action column is the action-head confidence used for peak picking.
+    Spotted rows wrap ``frame``, ``position_ms``, and the action value in
+    ``[...]`` so those three cells stand out in the CSV. The spreadsheet
+    fills the same three cells.
+    """
+    actions = list(distribution["confidence"])
+    fieldnames = ["frame", "position_ms", "spotted_action", *actions]
+    frames = distribution["frames"]
+    positions = distribution["positions"]
+    labels_at_position = _spotted_labels_by_position(
+        [int(position) for position in positions],
+        predictions or [],
+    )
+
+    out_parent = os.path.dirname(os.path.abspath(path))
+    if out_parent:
+        os.makedirs(out_parent, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for index, frame in enumerate(frames):
+            position = int(positions[index])
+            labels = labels_at_position.get(position, [])
+            row: dict[str, object] = {
+                "frame": _marked_csv_cell(int(frame)) if labels else int(frame),
+                "position_ms": _marked_csv_cell(position) if labels else position,
+                "spotted_action": ",".join(labels),
+            }
+            for action in actions:
+                value = distribution["confidence"][action][index]
+                row[action] = _marked_csv_cell(value) if action in labels else value
+            writer.writerow(row)
+    xlsx_path = os.path.splitext(path)[0] + ".xlsx"
+    _write_frame_confidence_xlsx(xlsx_path, distribution, predictions or [])
+    return xlsx_path
+
+
+def _marked_csv_cell(value: object) -> str:
+    return f"[{value}]"
+
+
+def _spotted_labels_by_position(
+    positions: list[int],
+    predictions: list[dict],
+    *,
+    tolerance_ms: int = 200,
+) -> dict[int, list[str]]:
+    """Map each table ``position_ms`` to the action names spotted on that frame."""
+    available = [int(position) for position in positions]
+    available_set = set(available)
+    labels: dict[int, list[str]] = {}
+    if not available:
+        return labels
+    for prediction in predictions:
+        label = str(prediction.get("label", ""))
+        if not label:
+            continue
+        target = int(prediction["position"])
+        if target in available_set:
+            matched = target
+        else:
+            nearest = min(available, key=lambda position: abs(position - target))
+            if abs(nearest - target) > tolerance_ms:
+                continue
+            matched = nearest
+        names = labels.setdefault(matched, [])
+        if label not in names:
+            names.append(label)
+    return labels
+
+
+def _spotted_positions(
+    positions: list[int],
+    predictions: list[dict],
+    *,
+    tolerance_ms: int = 200,
+) -> set[tuple[int, str]]:
+    """Map each prediction to a table ``position_ms`` and its action label."""
+    labels = _spotted_labels_by_position(
+        positions,
+        predictions,
+        tolerance_ms=tolerance_ms,
+    )
+    return {
+        (position, label)
+        for position, names in labels.items()
+        for label in names
+    }
+
+
+def _xlsx_col(index: int) -> str:
+    letters = ""
+    while index:
+        index, remainder = divmod(index - 1, 26)
+        letters = chr(65 + remainder) + letters
+    return letters
+
+
+def _write_frame_confidence_xlsx(
+    path: str,
+    distribution: dict,
+    predictions: list[dict],
+) -> None:
+    actions = list(distribution["confidence"])
+    headers = ["frame", "position_ms", "spotted_action", *actions]
+    frames = distribution["frames"]
+    positions = [int(position) for position in distribution["positions"]]
+    labels_at_position = _spotted_labels_by_position(positions, predictions)
+    spotted = {
+        (position, label)
+        for position, names in labels_at_position.items()
+        for label in names
+    }
+    action_columns = {action: column for column, action in enumerate(actions, start=4)}
+
+    rows_xml: list[str] = []
+    header_cells = []
+    for column, name in enumerate(headers, start=1):
+        ref = f"{_xlsx_col(column)}1"
+        header_cells.append(
+            f'<c r="{ref}" t="inlineStr" s="1"><is><t>{_xml_escape(name)}</t></is></c>'
+        )
+    rows_xml.append(f'<row r="1">{"".join(header_cells)}</row>')
+    for index, frame in enumerate(frames):
+        row_number = index + 2
+        position = positions[index]
+        names = labels_at_position.get(position, [])
+        row_style = ' s="2"' if names else ""
+        spotted_name = ",".join(names)
+        cells = [
+            f'<c r="A{row_number}"{row_style}><v>{int(frame)}</v></c>',
+            f'<c r="B{row_number}"{row_style}><v>{position}</v></c>',
+            (
+                f'<c r="C{row_number}" t="inlineStr"{row_style}>'
+                f"<is><t>{_xml_escape(spotted_name)}</t></is></c>"
+            ),
+        ]
+        for action in actions:
+            column = action_columns[action]
+            ref = f"{_xlsx_col(column)}{row_number}"
+            style = ' s="2"' if (position, action) in spotted else ""
+            value = distribution["confidence"][action][index]
+            cells.append(f'<c r="{ref}"{style}><v>{value}</v></c>')
+        rows_xml.append(f'<row r="{row_number}">{"".join(cells)}</row>')
+
+    sheet = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f"<sheetData>{''.join(rows_xml)}</sheetData></worksheet>"
+    )
+    styles = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="2">
+    <font><sz val="11"/><name val="Calibri"/></font>
+    <font><b/><sz val="11"/><name val="Calibri"/></font>
+  </fonts>
+  <fills count="3">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFFFF2CC"/></patternFill></fill>
+  </fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="3">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+    <xf numFmtId="0" fontId="0" fillId="2" borderId="0" xfId="0" applyFill="1"/>
+  </cellXfs>
+</styleSheet>
+"""
+    workbook = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="frame_confidences" sheetId="1" r:id="rId1"/></sheets>
+</workbook>
+"""
+    workbook_rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+</Relationships>
+"""
+    root_rels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>
+"""
+    content_types = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+</Types>
+"""
+    out_parent = os.path.dirname(os.path.abspath(path))
+    if out_parent:
+        os.makedirs(out_parent, exist_ok=True)
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", root_rels)
+        archive.writestr("xl/workbook.xml", workbook)
+        archive.writestr("xl/_rels/workbook.xml.rels", workbook_rels)
+        archive.writestr("xl/styles.xml", styles)
+        archive.writestr("xl/worksheets/sheet1.xml", sheet)
 
 
 def score_video(
@@ -449,6 +812,46 @@ def scores_to_predictions(
             )
     predictions.sort(key=lambda item: item["position"])
     return predictions
+
+
+def _frame_for_position(position_ms: int, fps: float, n_frames: int) -> int:
+    """Recover the frame index that ``scores_to_predictions`` encoded as milliseconds."""
+    approx = int(round(position_ms / 1000.0 * fps))
+    start = max(0, approx - 2)
+    end = min(n_frames, approx + 3)
+    for frame in range(start, end):
+        if int(frame / fps * 1000) == position_ms:
+            return frame
+    return min(max(approx, 0), n_frames - 1)
+
+
+def reject_background_dominated_spots(
+    predictions: list[dict],
+    action_scores: np.ndarray | None,
+    fps: float,
+    *,
+    tr_back: float = 0.53,
+    con_dif_tr: float = 0.15,
+) -> list[dict]:
+    """Drop a spotted action when background dominates it.
+
+    A spot is rejected when background is higher than ``tr_back`` and the
+    background confidence exceeds the spotted action by more than ``con_dif_tr``.
+    """
+    if action_scores is None or action_scores.size == 0:
+        return predictions
+    n_frames = int(action_scores.shape[0])
+    kept: list[dict] = []
+    for prediction in predictions:
+        frame = _frame_for_position(int(prediction["position"]), fps, n_frames)
+        background = float(action_scores[frame, 0])
+        action_confidence = float(
+            prediction.get("action_confidence", prediction.get("confidence", 0.0))
+        )
+        if background > tr_back and (background - action_confidence) > con_dif_tr:
+            continue
+        kept.append(prediction)
+    return kept
 
 
 def local_peak_indices(scores: np.ndarray, threshold: float) -> np.ndarray:

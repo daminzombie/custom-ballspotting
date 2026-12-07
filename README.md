@@ -441,6 +441,17 @@ Output format:
 
 Each prediction is **action-only**: **`confidence`** is the softmax probability for that class at the decoded frame (after temporal fusion, peak finding, displacement refinement, and per-class NMS).
 
+The same run also writes the confidence of **every action on every scored frame** as a CSV table (stride gaps and padded tail frames are omitted). By default that file sits next to `--output_path` as `*.frame_confidences.csv`, with the same table as `*.frame_confidences.xlsx`. Set **`frame_confidence_path`** to choose the path, or **`--no-write-frame-confidences`** to skip it. Open the `.xlsx` in a spreadsheet: one row is one frame, and `frame`, `position_ms`, and that action's cell are filled yellow. In the CSV those same three cells are wrapped in `[...]`.
+
+```csv
+frame,position_ms,spotted_action,background,pass,shot
+0,0,,0.98,0.02,0.0
+2,80,pass,0.88,0.11,0.01
+4,160,,0.19,0.78,0.03
+```
+
+`spotted_action` is the decoded action name when a prediction lands on that frame, and blank otherwise. `background` is the action-head background probability. Each other column is one action's confidence, the value used for peak picking. `position_ms` matches prediction `position`. The snippet above shows `pass` and `shot`; the file includes every action.
+
 ## Python API
 
 Training from another project:

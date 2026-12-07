@@ -6,6 +6,7 @@ from custom_ballspotting.actions import (
 )
 from custom_ballspotting.eval import compute_map, compute_per_class_ap, val_map
 from custom_ballspotting.inference import (
+    frame_confidence_distribution,
     infer_video,
     resolve_infer_video_params,
     score_video,
@@ -20,6 +21,7 @@ __all__ = [
     "compute_map",
     "compute_per_class_ap",
     "val_map",
+    "frame_confidence_distribution",
     "infer_video",
     "resolve_infer_video_params",
     "score_video",
