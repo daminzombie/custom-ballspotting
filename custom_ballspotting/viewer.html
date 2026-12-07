@@ -261,25 +261,27 @@
   </main>
   <script>
     const COLORS = {
+      background: "#8d9a84",
       pass: "#7dcea0",
       pass_received: "#5dade2",
-      tackle: "#f5b041",
-      interception: "#af7ac5",
-      ball_out_of_play: "#e67e22",
-      shot: "#ec7063",
-      goal: "#f7dc6f",
-      save: "#48c9b0",
-      foul: "#e74c3c",
-      clearance: "#85c1e9",
-      throw_in: "#d5dbdb",
-      corner: "#bb8fce",
       free_kick: "#f8c471",
       goal_kick: "#76d7c4",
+      corner: "#bb8fce",
+      throw_in: "#d5dbdb",
       recovery: "#82e0aa",
+      tackle: "#f5b041",
+      interception: "#af7ac5",
+      ball_out_of_play_clear: "#e67e22",
+      ball_out_of_play_distant: "#1a5276",
+      clearance: "#85c1e9",
       take_on: "#f1948a",
       substitution: "#aab7b8",
       block: "#d7bde2",
       aerial_duel: "#f0b27a",
+      shot: "#ec7063",
+      save: "#48c9b0",
+      foul: "#e74c3c",
+      goal: "#f7dc6f",
     };
 
     const player = document.getElementById("player");
@@ -351,7 +353,7 @@
         button.style.setProperty("--lane", String(lane));
         button.style.height = (28 + lane * 20) * 0.7 + "px";
         button.innerHTML = '<span class="stem"></span><span class="tag"></span>';
-        button.querySelector(".tag").textContent = initials(event.label);
+        button.querySelector(".tag").textContent = event.short || initials(event.label);
         button.title = event.label.replaceAll("_", " ") + " · frame " + event.frame;
         button.dataset.frame = String(event.frame);
         markers.appendChild(button);
@@ -496,7 +498,8 @@
       }
       badge.classList.add("show");
       document.getElementById("badge-swatch").style.background = colorFor(active.label);
-      document.getElementById("badge-label").textContent = active.label.replaceAll("_", " ") + " · " + active.team;
+      const team = active.team ? " · " + active.team : "";
+      document.getElementById("badge-label").textContent = active.label.replaceAll("_", " ") + team;
       document.getElementById("badge-meta").textContent = "frame " + active.frame + " · " + formatClock(active.time);
     }
 

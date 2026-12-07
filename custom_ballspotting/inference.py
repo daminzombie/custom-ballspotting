@@ -356,7 +356,7 @@ def infer_video(
     spotted_count = len(predictions)
     predictions = reject_background_dominated_spots(
         predictions,
-        action_scores,
+        scores,
         fps_infer,
     )
     result = {
@@ -375,9 +375,8 @@ def infer_video(
         _write_json(output_path, result)
     if confidence_path is not None:
         frame_confidences = frame_confidence_distribution(
-            action_scores,
+            scores,
             fps=fps_infer,
-            team_scores=team_scores,
             video_path=video.video_path,
         )
         xlsx_path = _write_frame_confidence_csv(

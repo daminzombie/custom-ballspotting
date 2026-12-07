@@ -1,7 +1,7 @@
 {
-  "video_path": "../.data/4b1cfb9062cc42dd9e9f5b394d4a08.mp4",
-  "model_checkpoint_path": "../checkpoints/custom_posttrain_from_custom_20260510_005732/custom_posttrain_from_custom_20260510_005732_best.pt",
-  "features_model_name": "regnety_002",
+  "video_path": "../.data/9ccb42ff680e4e0c86aa5d6da69822.mp4",
+  "model_checkpoint_path": "../checkpoints/custom_posttrain_from_custom_20261204_015303/custom_posttrain_from_custom_20261204_015303_best.pt",
+  "features_model_name": "regnety_008",
   "output_path": "../predictions/sample_predictions_720p.json",
   "frame_confidence_path": "../predictions/sample_predictions_720p.frame_confidences.json",
   "overlap": 68,

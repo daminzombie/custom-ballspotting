@@ -12,6 +12,37 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
+from custom_ballspotting.actions import Action
+
+# Timeline and confidence-bar abbreviations. First-letter initials collide
+# (corner/clearance, shot/save/substitution, block/background).
+_SHORT_NAMES: dict[str, str] = {
+    "background": "bg",
+    Action.PASS.value: "ps",
+    Action.PASS_RECEIVED.value: "pr",
+    Action.FREE_KICK.value: "fk",
+    Action.GOAL_KICK.value: "gk",
+    Action.CORNER.value: "cr",
+    Action.THROW_IN.value: "ti",
+    Action.RECOVERY.value: "rc",
+    Action.TACKLE.value: "tk",
+    Action.INTERCEPTION.value: "in",
+    Action.BALL_OUT_OF_PLAY_CLEAR.value: "bc",
+    Action.BALL_OUT_OF_PLAY_DISTANT.value: "bd",
+    Action.CLEARANCE.value: "cl",
+    Action.TAKE_ON.value: "to",
+    Action.SUBSTITUTION.value: "su",
+    Action.BLOCK.value: "bl",
+    Action.AERIAL_DUEL.value: "ad",
+    Action.SHOT.value: "sh",
+    Action.SAVE.value: "sv",
+    Action.FOUL.value: "fl",
+    Action.GOAL.value: "gl",
+}
+_missing_shorts = [action.value for action in Action if action.value not in _SHORT_NAMES]
+if _missing_shorts:
+    raise RuntimeError(f"viewer short names missing Action values: {_missing_shorts}")
+
 def _page() -> bytes:
     return Path(__file__).with_name("viewer.html").read_bytes()
 
@@ -30,10 +61,12 @@ def review_payload(predictions_path: str) -> tuple[dict, str]:
     for prediction in document.get("predictions") or []:
         position_ms = int(prediction["position"])
         frame = int(round(position_ms / 1000.0 * fps))
+        label = prediction.get("label", "")
         events.append(
             {
-                "label": prediction.get("label", ""),
-                "team": prediction.get("team", ""),
+                "label": label,
+                "short": _short_name(label),
+                "team": prediction.get("team") or "",
                 "frame": frame,
                 "position_ms": position_ms,
                 "time": frame / fps,
@@ -57,6 +90,9 @@ def _bare_cell(text: str) -> str:
 
 
 def _short_name(label: str) -> str:
+    known = _SHORT_NAMES.get(label)
+    if known:
+        return known
     return "".join(part[0] for part in label.split("_") if part)
 
 
@@ -144,7 +180,7 @@ def serve_predictions(predictions_path: str, port: int = 8765, open_browser: boo
                         break
                     try:
                         self.wfile.write(chunk)
-                    except (BrokenPipeError, ConnectionResetError):
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                         return
                     remaining -= len(chunk)
 
