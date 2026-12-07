@@ -8,6 +8,7 @@ from custom_ballspotting.actions import (
 )
 from custom_ballspotting.eval import compute_map, val_map
 from custom_ballspotting.inference import (
+    frame_confidence_distribution,
     infer_video,
     resolve_infer_video_params,
     score_video,
@@ -23,6 +24,7 @@ __all__ = [
     "NUM_TEAM_ACTION_CLASSES",
     "compute_map",
     "val_map",
+    "frame_confidence_distribution",
     "infer_video",
     "resolve_infer_video_params",
     "score_video",

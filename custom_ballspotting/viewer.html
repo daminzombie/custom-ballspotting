@@ -1,0 +1,554 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Action spotting</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #12160f;
+      --panel: #1c2418;
+      --line: #3d4a34;
+      --text: #e7eedf;
+      --muted: #a3b296;
+      --playhead: #f4f7ef;
+      --text-line: calc(13px * 1.7);
+      --tl: 0.7;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: var(--bg);
+      color: var(--text);
+      font: 14px/1.4 "Segoe UI", sans-serif;
+    }
+    main {
+      width: min(1650px, calc(100vw - 32px));
+      margin: 20px auto var(--text-line);
+    }
+    h1 {
+      margin: 0 0 12px;
+      font-size: 18px;
+      font-weight: 650;
+    }
+    .screen {
+      position: relative;
+      background: #000;
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    video {
+      display: block;
+      width: 100%;
+      max-height: calc(69vh - var(--text-line) - 64px);
+      background: #000;
+    }
+    .badge {
+      position: absolute;
+      left: 16px;
+      bottom: 16px;
+      display: none;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      background: rgba(12, 16, 10, 0.82);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+    }
+    .badge.show { display: flex; }
+    .swatch {
+      width: 10px;
+      height: 28px;
+      border-radius: 3px;
+    }
+    .badge strong { display: block; font-size: 16px; }
+    .badge span { color: var(--muted); font-size: 12px; }
+    .status {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 10px 2px 8px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .timeline {
+      position: relative;
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: calc(12px * var(--tl)) 28px calc(8px * var(--tl));
+      cursor: pointer;
+    }
+    .timeline:focus {
+      outline: 1px solid #c5d4b8;
+      outline-offset: 2px;
+    }
+    #scale {
+      position: relative;
+    }
+    #frame-marks {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 0;
+    }
+    .frame-mark {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 1px;
+      background: rgba(231, 238, 223, 0.55);
+    }
+    .frame-mark span {
+      position: absolute;
+      top: 0;
+      left: 3px;
+      color: var(--muted);
+      font-size: 10px;
+      white-space: nowrap;
+    }
+    #markers {
+      position: relative;
+      height: calc(72px * var(--tl));
+      z-index: 2;
+    }
+    .marker {
+      position: absolute;
+      bottom: 0;
+      transform: translateX(-50%);
+      width: 2px;
+      border: 0;
+      padding: 0;
+      background: transparent;
+      pointer-events: none;
+    }
+    .marker .stem {
+      position: absolute;
+      left: 0;
+      bottom: 0;
+      width: 2px;
+      height: calc((18px + var(--lane) * 20px) * var(--tl));
+      background: var(--color);
+    }
+    .marker .tag {
+      position: absolute;
+      left: 1px;
+      bottom: calc((20px + var(--lane) * 20px) * var(--tl));
+      transform: translateX(-50%);
+      white-space: nowrap;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: var(--color);
+      color: #10140e;
+      font-size: 11px;
+      font-weight: 650;
+    }
+    .marker.active .tag { outline: 2px solid #fff; }
+    .track {
+      position: relative;
+      height: calc(10px * var(--tl));
+      margin-top: calc(8px * var(--tl));
+      border-radius: 99px;
+      background: #2a3424;
+      cursor: pointer;
+    }
+    #playhead {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 2px;
+      background: var(--playhead);
+      transform: translateX(-1px);
+      pointer-events: none;
+      z-index: 3;
+    }
+    #ruler {
+      position: relative;
+      height: calc(22px * var(--tl));
+      margin-top: calc(8px * var(--tl));
+      color: var(--muted);
+      font-size: 11px;
+    }
+    .tick {
+      position: absolute;
+      top: 0;
+      transform: translateX(-50%);
+    }
+    .confidence-bars {
+      display: flex;
+      align-items: stretch;
+      gap: 4px;
+      height: 124px;
+      margin-top: 10px;
+      padding: 8px 12px 6px;
+      background: #10140e;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+    }
+    .conf-bar-col {
+      flex: 1 1 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-width: 0;
+      height: 100%;
+    }
+    .conf-bar-plot {
+      flex: 1 1 auto;
+      width: 100%;
+      min-height: 0;
+      margin-top: 14px;
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      border-bottom: 1px solid var(--line);
+    }
+    .conf-bar-fill {
+      position: relative;
+      width: 62%;
+      height: 0;
+      border-radius: 2px 2px 0 0;
+      background: var(--bar, #c5d4b8);
+    }
+    .conf-bar-value {
+      position: absolute;
+      left: 50%;
+      bottom: calc(100% + 2px);
+      transform: translateX(-50%);
+      color: var(--text);
+      font: 10px/1 ui-monospace, Consolas, monospace;
+      white-space: nowrap;
+      pointer-events: none;
+    }
+    .conf-bar-label {
+      margin-top: 4px;
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 1;
+      color: var(--text);
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Action spotting</h1>
+    <div class="screen">
+      <video id="player" src="/video" controls playsinline tabindex="-1"></video>
+      <div id="badge" class="badge">
+        <i id="badge-swatch" class="swatch"></i>
+        <div>
+          <strong id="badge-label"></strong>
+          <span id="badge-meta"></span>
+        </div>
+      </div>
+    </div>
+    <div class="status">
+      <span id="now">frame 0</span>
+      <span id="count"></span>
+    </div>
+    <div id="timeline" class="timeline" tabindex="0" aria-label="Frame timeline">
+      <div id="scale">
+        <div id="frame-marks"></div>
+        <div id="playhead"></div>
+        <div id="markers"></div>
+        <div id="track" class="track"></div>
+        <div id="ruler"></div>
+      </div>
+    </div>
+    <div id="confidence-bars" class="confidence-bars" aria-label="Action confidences"></div>
+  </main>
+  <script>
+    const COLORS = {
+      pass: "#7dcea0",
+      pass_received: "#5dade2",
+      tackle: "#f5b041",
+      interception: "#af7ac5",
+      ball_out_of_play: "#e67e22",
+      shot: "#ec7063",
+      goal: "#f7dc6f",
+      save: "#48c9b0",
+      foul: "#e74c3c",
+      clearance: "#85c1e9",
+      throw_in: "#d5dbdb",
+      corner: "#bb8fce",
+      free_kick: "#f8c471",
+      goal_kick: "#76d7c4",
+      recovery: "#82e0aa",
+      take_on: "#f1948a",
+      substitution: "#aab7b8",
+      block: "#d7bde2",
+      aerial_duel: "#f0b27a",
+    };
+
+    const player = document.getElementById("player");
+    const timeline = document.getElementById("timeline");
+    const scale = document.getElementById("scale");
+    const frameMarks = document.getElementById("frame-marks");
+    const markers = document.getElementById("markers");
+    const playhead = document.getElementById("playhead");
+    const ruler = document.getElementById("ruler");
+    const badge = document.getElementById("badge");
+    const now = document.getElementById("now");
+    const count = document.getElementById("count");
+
+    let fps = 25;
+    let events = [];
+    let duration = 0;
+    let steppedFrame = null;
+    let confidenceRows = {};
+    let confidenceShorts = [];
+    let confidenceLabels = [];
+
+    function colorFor(label) {
+      return COLORS[label] || "#c5d4b8";
+    }
+
+    function totalFrames() {
+      if (duration > 0) return Math.max(1, Math.round(duration * fps));
+      const maxFrame = events.reduce((max, event) => Math.max(max, event.frame), 1);
+      return maxFrame + 1;
+    }
+
+    function frameAt(time) {
+      if (steppedFrame != null) return steppedFrame;
+      return Math.max(0, Math.round(time * fps));
+    }
+
+    function timeAt(frame) {
+      return frame / fps;
+    }
+
+    function initials(label) {
+      return label.split("_").filter(Boolean).map((word) => word[0]).join("");
+    }
+
+    function formatClock(seconds) {
+      const whole = Math.max(0, Math.floor(seconds));
+      const minutes = Math.floor(whole / 60);
+      const secs = whole % 60;
+      return String(minutes).padStart(2, "0") + ":" + String(secs).padStart(2, "0");
+    }
+
+    function layoutMarkers() {
+      const width = markers.clientWidth || 1;
+      const frames = totalFrames();
+      const minGap = 26;
+      const laneEnds = [];
+      markers.innerHTML = "";
+      const ordered = events.slice().sort((a, b) => a.frame - b.frame);
+      for (const event of ordered) {
+        const x = (event.frame / frames) * width;
+        let lane = 0;
+        while (laneEnds[lane] != null && x - laneEnds[lane] < minGap) lane += 1;
+        laneEnds[lane] = x;
+        const button = document.createElement("button");
+        button.className = "marker";
+        button.type = "button";
+        button.style.left = (event.frame / frames) * 100 + "%";
+        button.style.setProperty("--color", colorFor(event.label));
+        button.style.setProperty("--lane", String(lane));
+        button.style.height = (28 + lane * 20) * 0.7 + "px";
+        button.innerHTML = '<span class="stem"></span><span class="tag"></span>';
+        button.querySelector(".tag").textContent = initials(event.label);
+        button.title = event.label.replaceAll("_", " ") + " · frame " + event.frame;
+        button.dataset.frame = String(event.frame);
+        markers.appendChild(button);
+      }
+      markers.style.height = Math.max(72, 28 + laneEnds.length * 20) * 0.7 + "px";
+    }
+
+    function layoutFrameMarks() {
+      frameMarks.innerHTML = "";
+      const frames = totalFrames();
+      for (let frame = 0; frame <= frames; frame += 100) {
+        const mark = document.createElement("div");
+        mark.className = "frame-mark";
+        mark.style.left = (frame / frames) * 100 + "%";
+        const label = document.createElement("span");
+        label.textContent = String(frame);
+        mark.appendChild(label);
+        frameMarks.appendChild(mark);
+      }
+    }
+
+    function layoutRuler() {
+      ruler.innerHTML = "";
+      if (duration <= 0) return;
+      const step = duration > 60 ? 10 : 5;
+      for (let second = 0; second <= duration + 0.01; second += step) {
+        const tick = document.createElement("span");
+        tick.className = "tick";
+        tick.style.left = (second / duration) * 100 + "%";
+        tick.textContent = formatClock(second);
+        ruler.appendChild(tick);
+      }
+    }
+
+    function seekFrame(frame) {
+      const last = totalFrames();
+      const clamped = Math.min(last, Math.max(0, frame));
+      steppedFrame = clamped;
+      const target = Math.min(duration || timeAt(clamped), Math.max(0, timeAt(clamped)));
+      player.currentTime = target;
+      paint();
+    }
+
+    function onArrow(event) {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      event.stopPropagation();
+      player.pause();
+      const delta = event.key === "ArrowRight" ? 1 : -1;
+      seekFrame(frameAt(player.currentTime || 0) + delta);
+    }
+
+    document.addEventListener("keydown", onArrow, true);
+    timeline.addEventListener("keydown", onArrow);
+    timeline.addEventListener("pointerdown", () => timeline.focus());
+    player.addEventListener("focus", () => player.blur());
+    player.addEventListener("play", () => {
+      steppedFrame = null;
+    });
+
+    function activeEvent() {
+      if (!events.length || !Number.isFinite(player.currentTime)) return null;
+      const frame = frameAt(player.currentTime);
+      let best = null;
+      let bestDistance = Infinity;
+      for (const event of events) {
+        const distance = Math.abs(event.frame - frame);
+        if (distance < bestDistance) {
+          best = event;
+          bestDistance = distance;
+        }
+      }
+      return bestDistance <= 1 ? best : null;
+    }
+
+    function paintConfidence(frame) {
+      const bars = document.getElementById("confidence-bars");
+      const values = confidenceRows[String(frame)];
+      if (bars.childElementCount !== confidenceLabels.length) {
+        bars.replaceChildren();
+        confidenceLabels.forEach((label, index) => {
+          const column = document.createElement("div");
+          column.className = "conf-bar-col";
+          const plot = document.createElement("div");
+          plot.className = "conf-bar-plot";
+          const fill = document.createElement("div");
+          fill.className = "conf-bar-fill";
+          fill.style.background = colorFor(label);
+          const valueLabel = document.createElement("span");
+          valueLabel.className = "conf-bar-value";
+          fill.appendChild(valueLabel);
+          plot.appendChild(fill);
+          const name = document.createElement("span");
+          name.className = "conf-bar-label";
+          name.textContent = confidenceShorts[index];
+          column.append(plot, name);
+          bars.appendChild(column);
+        });
+      }
+      if (!values) {
+        bars.querySelectorAll(".conf-bar-fill").forEach((fill) => {
+          fill.style.height = "0";
+          fill.querySelector(".conf-bar-value").textContent = "";
+        });
+        return;
+      }
+      let peak = -1;
+      let peakIndex = -1;
+      values.forEach((value, index) => {
+        if (confidenceLabels[index] === "background") return;
+        if (value > peak) {
+          peak = value;
+          peakIndex = index;
+        }
+      });
+      values.forEach((value, index) => {
+        const column = bars.children[index];
+        if (!column) return;
+        const fill = column.querySelector(".conf-bar-fill");
+        const score = Math.max(0, Math.min(1, value));
+        fill.style.height = score * 100 + "%";
+        fill.style.background = index === peakIndex ? "#ff1f1f" : colorFor(confidenceLabels[index]);
+        fill.querySelector(".conf-bar-value").textContent = value.toFixed(2);
+        column.title = confidenceLabels[index].replaceAll("_", " ") + " " + value.toFixed(2);
+      });
+    }
+
+    function paint() {
+      const frame = frameAt(player.currentTime || 0);
+      const time = steppedFrame != null ? timeAt(frame) : (Number.isFinite(player.currentTime) ? player.currentTime : 0);
+      const span = duration > 0 ? duration : timeAt(totalFrames());
+      playhead.style.left = (time / span) * 100 + "%";
+      now.textContent = "frame " + frame + " · " + formatClock(time) + "." + String(Math.floor((time % 1) * 1000)).padStart(3, "0");
+      paintConfidence(frame);
+      const active = activeEvent();
+      for (const button of markers.querySelectorAll(".marker")) {
+        button.classList.toggle("active", active && button.dataset.frame === String(active.frame));
+      }
+      if (!active) {
+        badge.classList.remove("show");
+        return;
+      }
+      badge.classList.add("show");
+      document.getElementById("badge-swatch").style.background = colorFor(active.label);
+      document.getElementById("badge-label").textContent = active.label.replaceAll("_", " ") + " · " + active.team;
+      document.getElementById("badge-meta").textContent = "frame " + active.frame + " · " + formatClock(active.time);
+    }
+
+    function frameFromPointer(clientX) {
+      const rect = scale.getBoundingClientRect();
+      const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      return Math.round(ratio * totalFrames());
+    }
+
+    timeline.addEventListener("click", (event) => {
+      if (event.button !== 0) return;
+      seekFrame(frameFromPointer(event.clientX));
+    });
+
+    player.addEventListener("loadedmetadata", () => {
+      duration = player.duration || 0;
+      layoutMarkers();
+      layoutFrameMarks();
+      layoutRuler();
+      paint();
+    });
+    player.addEventListener("timeupdate", paint);
+    player.addEventListener("seeked", () => {
+      if (steppedFrame != null && Math.abs((player.currentTime || 0) - timeAt(steppedFrame)) > 1.5 / fps) {
+        steppedFrame = null;
+      }
+      paint();
+    });
+    window.addEventListener("resize", () => {
+      layoutMarkers();
+      layoutFrameMarks();
+      paint();
+    });
+
+    fetch("/api/predictions")
+      .then((response) => response.json())
+      .then((payload) => {
+        fps = payload.fps || 25;
+        events = payload.events || [];
+        const table = payload.frame_confidences || {};
+        confidenceRows = table.rows || {};
+        confidenceShorts = table.shorts || [];
+        confidenceLabels = table.labels || [];
+        count.textContent = events.length + " spotted actions";
+        layoutMarkers();
+        layoutFrameMarks();
+        paint();
+      })
+      .catch((error) => {
+        count.textContent = "Could not load predictions";
+        console.error(error);
+      });
+  </script>
+</body>
+</html>

@@ -160,6 +160,19 @@ def _run_train_command(require_pretrained: bool, force_no_pretrained: bool, **kw
 )
 @click.option("--model_checkpoint_path", type=str, default=None)
 @click.option("--output_path", type=str, default=None)
+@click.option(
+    "--frame_confidence_path",
+    type=str,
+    default=None,
+    help="CSV table of per-frame confidence for every action. "
+    "Defaults to a sibling of --output_path named *.frame_confidences.csv.",
+)
+@click.option(
+    "--write-frame-confidences/--no-write-frame-confidences",
+    "write_frame_confidences",
+    default=None,
+    help="Write the per-frame confidence CSV. Default writes it next to --output_path.",
+)
 @click.option("--clip_frames_count", type=int, default=None)
 @click.option("--overlap", type=int, default=None)
 @click.option("--stride", type=int, default=None)
@@ -216,10 +229,39 @@ def infer_video(config_path: str | None, **kwargs):
     values["output_path"] = resolve_config_path(
         values.get("output_path", "predictions.json"), config_path
     )
+    frame_confidence_path = values.get("frame_confidence_path")
+    if frame_confidence_path:
+        values["frame_confidence_path"] = resolve_config_path(frame_confidence_path, config_path)
     infer_params = infer_video_param_names()
     filtered = {k: v for k, v in values.items() if k in infer_params}
-    result = infer_video_fn(**filtered)
-    click.echo(f"Saved {len(result['predictions'])} predictions to {values['output_path']}")
+    infer_video_fn(**filtered)
+
+
+@cli.command("view")
+@click.option("--config", "config_path", type=str, default=None)
+@click.option("--predictions", "predictions_path", type=str, default=None)
+@click.option("--port", type=int, default=8765)
+def view(config_path: str | None, predictions_path: str | None, port: int):
+    """Play a video with spotted actions drawn on a timeline by frame number."""
+    from pathlib import Path
+
+    from custom_ballspotting.viewer import serve_predictions
+
+    if predictions_path is None and config_path is not None:
+        configured = load_json_config(config_path)
+        predictions_path = configured.get("output_path")
+        if not predictions_path:
+            raise click.ClickException("Config has no output_path")
+    if predictions_path is None:
+        default = Path("predictions/sample_predictions_720p.json")
+        if not default.is_file():
+            raise click.ClickException("Provide --predictions or --config")
+        predictions_path = str(default.resolve())
+    else:
+        predictions_path = resolve_config_path(predictions_path, config_path)
+    if not Path(predictions_path).is_file():
+        raise click.ClickException(f"Predictions file not found: {predictions_path}")
+    serve_predictions(predictions_path, port=port)
 
 
 def _required(values: dict, key: str):
