@@ -84,7 +84,8 @@ class TrainConfig:
     camera_move_proba: float = 0.1
     crop_proba: float = 0.1
     even_choice_proba: float = 0.0
-    train_split: float = 0.9  # used only when run_validation is true
+    #: Fraction of clip duration for training. Whole videos stay on one side.
+    train_split: float = 0.9
     run_validation: bool = True  # select checkpoints by held-out validation metric by default
     eval_metric: str = "map"  # "map" or "loss"; "map" requires run_validation=True
     map_delta_frames: int = 5  # frame-count tolerance for mAP TP matching
@@ -821,18 +822,119 @@ def _format_step_log(
     )
 
 
+def _video_duration_seconds(clips: list[VideoClip]) -> float:
+    """Union of clip spans. Overlapping training windows are counted once."""
+    intervals: list[tuple[int, int]] = []
+    for clip in clips:
+        if not clip.frames:
+            continue
+        start = clip.frames[0].original_video_frame_nr
+        end = clip.frames[-1].original_video_frame_nr
+        if end < start:
+            start, end = end, start
+        intervals.append((start, end))
+    if not intervals:
+        return 0.0
+    intervals.sort()
+    merged: list[tuple[int, int]] = [intervals[0]]
+    for start, end in intervals[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end + 1:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    fps = float(clips[0].source_video.metadata_fps)
+    span_frames = sum(end - start + 1 for start, end in merged)
+    if fps > 0 and fps == fps and fps != float("inf"):
+        return span_frames / fps
+    return float(span_frames)
+
+
 def split_by_video(
     clips: list[VideoClip], train_split: float, random_seed: int
 ) -> tuple[list[VideoClip], list[VideoClip]]:
+    """Assign whole videos to train or val so validation holds about ``1 - train_split`` of clip time.
+
+    Videos are shuffled with ``random_seed``. The smaller side is filled first: a video
+    goes to validation when its duration still fits in the validation budget. A 50-minute
+    match therefore stays in training unless it is needed to get near the budget, and a
+    30-second clip can fill the remainder. One video is never cut across the two sides.
+    """
     by_video: dict[str, list[VideoClip]] = {}
     for clip in clips:
         by_video.setdefault(clip.source_video.video_id or clip.source_video.video_path, []).append(clip)
     video_ids = sorted(by_video)
-    random.Random(random_seed).shuffle(video_ids)
-    split_idx = max(1, int(len(video_ids) * train_split))
-    train_ids = set(video_ids[:split_idx])
+    if not video_ids:
+        return [], []
+
+    durations = {video_id: _video_duration_seconds(by_video[video_id]) for video_id in video_ids}
+    total = sum(durations.values())
+    shuffled = list(video_ids)
+    random.Random(random_seed).shuffle(shuffled)
+
+    if len(shuffled) == 1 or total <= 0 or train_split >= 1:
+        train_clips = [clip for video_id in shuffled for clip in by_video[video_id]]
+        print(
+            "Validation split "
+            f"train_videos={len(shuffled)} val_videos={len(shuffled)} "
+            f"train_s={total:.1f} val_s={total:.1f} "
+            "(validation reuses training clips)",
+            flush=True,
+        )
+        return train_clips, train_clips
+
+    target_val = total * (1.0 - train_split)
+    val_ids: list[str] = []
+    train_ids: list[str] = []
+    val_dur = 0.0
+    for video_id in shuffled:
+        duration = durations[video_id]
+        if val_dur + duration <= target_val:
+            val_ids.append(video_id)
+            val_dur += duration
+        else:
+            train_ids.append(video_id)
+
+    if not val_ids and len(train_ids) >= 2:
+        shortest = min(train_ids, key=lambda video_id: (durations[video_id], video_id))
+        train_ids.remove(shortest)
+        val_ids.append(shortest)
+        val_dur = durations[shortest]
+
+    if len(train_ids) >= 2 and val_ids:
+        current_err = abs(val_dur - target_val)
+        best_id = None
+        best_err = current_err
+        for video_id in train_ids:
+            err = abs(val_dur + durations[video_id] - target_val)
+            if err < best_err:
+                best_err = err
+                best_id = video_id
+        if best_id is not None:
+            train_ids.remove(best_id)
+            val_ids.append(best_id)
+            val_dur += durations[best_id]
+
+    if not train_ids:
+        longest = max(val_ids, key=lambda video_id: (durations[video_id], video_id))
+        val_ids.remove(longest)
+        train_ids.append(longest)
+        val_dur -= durations[longest]
+
+    if not val_ids:
+        val_ids = list(train_ids)
+        val_dur = sum(durations[video_id] for video_id in val_ids)
+
     train_clips = [clip for video_id in train_ids for clip in by_video[video_id]]
-    val_clips = [clip for video_id in video_ids[split_idx:] for clip in by_video[video_id]]
-    if not val_clips:
-        val_clips = train_clips
+    val_clips = [clip for video_id in val_ids for clip in by_video[video_id]]
+    train_s = sum(durations[video_id] for video_id in train_ids)
+    val_share = val_dur / total if total else 0.0
+    print(
+        "Validation split by clip duration "
+        f"train_videos={len(train_ids)} val_videos={len(val_ids)} "
+        f"train_s={train_s:.1f} ({(train_s / total):.1%}) "
+        f"val_s={val_dur:.1f} ({val_share:.1%}) "
+        f"target_val={target_val:.1f}s",
+        flush=True,
+    )
     return train_clips, val_clips
