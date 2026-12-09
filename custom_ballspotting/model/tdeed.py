@@ -5,6 +5,7 @@ import torch
 import torchvision.transforms as T
 from torch import nn
 
+from custom_ballspotting.actions import NUM_BACKGROUND_CLASSES
 from custom_ballspotting.model.layers import EDSGPMIXERLayers, FCLayers
 from custom_ballspotting.model.shift import make_temporal_shift
 
@@ -48,7 +49,7 @@ class CustomTDeedModule(nn.Module):
             k=sgp_k,
             concat=True,
         )
-        self._pred_action = FCLayers(feat_dim, num_actions + 1)
+        self._pred_action = FCLayers(feat_dim, num_actions + NUM_BACKGROUND_CLASSES)
         self._pred_displ = FCLayers(feat_dim, 1)
         self.augmentation = T.Compose(
             [
@@ -104,5 +105,5 @@ class CustomTDeedModule(nn.Module):
 
 
 def action_probabilities(outputs: dict[str, torch.Tensor]) -> torch.Tensor:
-    """Per-timestep softmax over action head (incl. background at index 0)."""
+    """Per-timestep softmax over the head: in-play, dead-ball, then each action."""
     return torch.softmax(outputs["action_logits"], dim=-1)

@@ -15,6 +15,8 @@ from tqdm import tqdm
 from custom_ballspotting.actions import (
     Action,
     NUM_ACTION_CLASSES,
+    NUM_BACKGROUND_CLASSES,
+    NUM_HEAD_CLASSES,
     TRAINING_CE_RELATIVE_WEIGHTS,
 )
 from custom_ballspotting.checkpoints import (
@@ -219,9 +221,9 @@ def train_model(
 
     epoch_summary_path = os.path.join(run_log_dir, "epoch_summary.log")
 
-    # Action CE weight vector: background=1.0, then one weight per action.
+    # Both backgrounds stay at weight 1.0. Foreground weights are unchanged.
     action_class_weights = torch.tensor(
-        [1.0]
+        [1.0] * NUM_BACKGROUND_CLASSES
         + [
             config.ce_foreground_scale * TRAINING_CE_RELATIVE_WEIGHTS[action]
             for action in Action
@@ -452,6 +454,7 @@ def train_model(
                     "config": config.__dict__,
                     "head_type": "action_only",
                     "num_action_classes": NUM_ACTION_CLASSES,
+                    "num_background_classes": NUM_BACKGROUND_CLASSES,
                     "num_train_clips": len(train_clips),
                     "num_val_clips": len(val_clips),
                     "run_validation": config.run_validation,
@@ -494,6 +497,7 @@ def train_model(
                     "config": config.__dict__,
                     "head_type": "action_only",
                     "num_action_classes": NUM_ACTION_CLASSES,
+                    "num_background_classes": NUM_BACKGROUND_CLASSES,
                     "num_train_clips": len(train_clips),
                     "num_val_clips": len(val_clips),
                     "run_validation": config.run_validation,
@@ -656,7 +660,7 @@ def run_epoch(
             forward_start_t = time.perf_counter()
             with torch.amp.autocast(device_type=device_type, enabled=use_cuda):
                 outputs = model(clip_tensor, inference=not training)
-                action_logits = outputs["action_logits"].reshape(-1, NUM_ACTION_CLASSES + 1)
+                action_logits = outputs["action_logits"].reshape(-1, NUM_HEAD_CLASSES)
                 action_labels = action_label_ids.reshape(-1)
                 cls_loss = F.cross_entropy(
                     action_logits,

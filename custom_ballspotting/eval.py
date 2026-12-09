@@ -17,6 +17,8 @@ from torch.utils.data import DataLoader
 
 from custom_ballspotting.actions import (
     NUM_ACTION_CLASSES,
+    NUM_BACKGROUND_CLASSES,
+    NUM_HEAD_CLASSES,
     Action,
     foreground_column_for_action,
 )
@@ -228,14 +230,14 @@ def val_map(
                     clips,
                     loader,
                     device,
-                    num_classes_with_background=NUM_ACTION_CLASSES + 1,
+                    num_classes_with_background=NUM_HEAD_CLASSES,
                 )
             else:
                 full_scores = score_video(model, clips, loader, device=device)
             del loader
             num_frames = full_scores.shape[0]
 
-            scores_fg = full_scores[:, 1:]
+            scores_fg = full_scores[:, NUM_BACKGROUND_CLASSES:]
             if dudek_style_scoring and use_snms:
                 scores_fg = soft_non_maximum_suppression(
                     scores_fg,

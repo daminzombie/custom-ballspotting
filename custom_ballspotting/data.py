@@ -1,3 +1,4 @@
+import bisect
 import dataclasses
 import json
 import os
@@ -18,7 +19,10 @@ from tqdm import tqdm
 
 from custom_ballspotting.actions import (
     Action,
+    BACKGROUND_DEAD_BALL,
+    BACKGROUND_IN_PLAY,
     action_to_index,
+    dead_ball_frame_intervals,
 )
 from custom_ballspotting.augmentations import (
     augment_with_camera_movement,
@@ -34,6 +38,8 @@ SOCCERNET_BALL_LABELS_JSON = "Labels-ball.json"
 class Annotation:
     label: Action
     position: int
+    #: ``foot``, ``head``, ``body``, or ``hand`` when the source label has it.
+    body_part: str | None = None
 
     def frame_nr(self, fps: float) -> int:
         return int(self.position / 1000 * fps)
@@ -58,6 +64,13 @@ class VideoRecord:
     #: Set via ``ground_truth.json`` / ``Labels-ball.json`` keys ``soccernet_game_id`` or ``UrlLocal``,
     #: or inferred as the first three segments of ``video_id`` when applicable.
     soccernet_game_id: str | None = None
+
+    @cached_property
+    def dead_ball_bounds(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """Inclusive frame bounds of dead-ball spans. Computed once per video."""
+        fps = self.metadata_fps
+        intervals = dead_ball_frame_intervals(self.annotations, fps if fps and fps > 0 else 25.0)
+        return tuple(start for start, _ in intervals), tuple(end for _, end in intervals)
 
     @cached_property
     def metadata_fps(self) -> float:
@@ -255,6 +268,7 @@ class TDeedClip:
                 target_idx = idx + offset
                 action_label_ids[target_idx] = action_idx
                 displacement[idx + offset] = float(offset)
+        _mark_dead_ball_background(clip, action_label_ids)
         label_done_t = time.perf_counter()
 
         def load_image(path: str):
@@ -320,6 +334,20 @@ class TDeedClip:
         )
 
 
+def _mark_dead_ball_background(clip: VideoClip, action_label_ids: torch.Tensor) -> None:
+    """Relabel still-background frames that fall inside a precomputed dead-ball span."""
+    starts, ends = clip.source_video.dead_ball_bounds
+    if not starts:
+        return
+    for idx, frame in enumerate(clip.frames):
+        if int(action_label_ids[idx]) != BACKGROUND_IN_PLAY:
+            continue
+        frame_nr = frame.original_video_frame_nr
+        interval = bisect.bisect_right(starts, frame_nr) - 1
+        if interval >= 0 and frame_nr <= ends[interval]:
+            action_label_ids[idx] = BACKGROUND_DEAD_BALL
+
+
 class CustomTDeedDataset(Dataset):
     def __init__(
         self,
@@ -345,9 +373,17 @@ class CustomTDeedDataset(Dataset):
         self.profile_items = profile_items
         self._profile_seen = 0
         self.clip_ids_by_label: dict[Action, list[int]] = {action: [] for action in Action}
+        seen_videos: set[int] = set()
         for idx, clip in enumerate(self.clips):
             for annotation in clip.unique_annotations:
                 self.clip_ids_by_label[annotation.label].append(idx)
+            video = clip.source_video
+            video_key = id(video)
+            if video_key not in seen_videos:
+                seen_videos.add(video_key)
+                # Fill the cached bounds in the parent process so workers do not
+                # recompute them, and so the per-clip label pass is a bisect only.
+                _ = video.dead_ball_bounds
 
     def __del__(self):
         executor = getattr(self, "_image_executor", None)
@@ -444,7 +480,12 @@ def annotations_from_ground_truth_payload(
                 continue
             raise
         pos = int(item["position"])
-        out.append(Annotation(label=action, position=pos))
+        body_part = item.get("body_part")
+        if isinstance(body_part, str):
+            body_part = body_part.strip().lower() or None
+        else:
+            body_part = None
+        out.append(Annotation(label=action, position=pos, body_part=body_part))
     return out
 
 

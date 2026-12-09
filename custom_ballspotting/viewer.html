@@ -262,6 +262,8 @@
   <script>
     const COLORS = {
       background: "#8d9a84",
+      in_play_background: "#8d9a84",
+      dead_ball_background: "#5d6d7e",
       pass: "#7dcea0",
       pass_received: "#5dade2",
       free_kick: "#f8c471",
@@ -463,7 +465,7 @@
       let peak = -1;
       let peakIndex = -1;
       values.forEach((value, index) => {
-        if (confidenceLabels[index] === "background") return;
+        if (confidenceLabels[index] === "background" || confidenceLabels[index].endsWith("_background")) return;
         if (value > peak) {
           peak = value;
           peakIndex = index;

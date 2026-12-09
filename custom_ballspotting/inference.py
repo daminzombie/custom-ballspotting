@@ -13,7 +13,13 @@ import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from custom_ballspotting.actions import Action, NUM_ACTION_CLASSES
+from custom_ballspotting.actions import (
+    Action,
+    BACKGROUND_CLASS_NAMES,
+    NUM_ACTION_CLASSES,
+    NUM_BACKGROUND_CLASSES,
+    NUM_HEAD_CLASSES,
+)
 from custom_ballspotting.checkpoints import read_checkpoint_metadata
 from custom_ballspotting.data import (
     CustomTDeedDataset,
@@ -123,6 +129,14 @@ def resolve_infer_video_params(
                 f"but this install has NUM_ACTION_CLASSES={NUM_ACTION_CLASSES}. "
                 "Use a checkpoint trained with the same Action enum / actions.py, or "
                 "align the code with the checkpoint."
+            )
+        n_background = meta.get("num_background_classes", 1)
+        if int(n_background) != NUM_BACKGROUND_CLASSES:
+            raise ValueError(
+                f"Checkpoint has num_background_classes={n_background}, "
+                f"but this code expects {NUM_BACKGROUND_CLASSES} "
+                "(in_play_background and dead_ball_background). "
+                "Retrain, or load backbone weights only."
             )
         head_type = meta.get("head_type")
         if head_type == "separate_action_team":
@@ -450,7 +464,8 @@ def frame_confidence_distribution(
     """Per-frame action confidence for every action, aligned like prediction JSON.
 
     ``action_scores`` is the dense matrix from :func:`score_video`: one row per
-    original video frame, column 0 background, then one column per :class:`Action`.
+    original video frame, then in-play background, dead-ball background, and one
+    column per :class:`Action`.
     Frames that were never scored (stride gaps, clip padding) are omitted.
     ``positions`` are milliseconds from the start of the video, same as prediction
     ``position``. ``confidence`` and ``team_confidences`` use the same names as
@@ -464,11 +479,12 @@ def frame_confidence_distribution(
     frames = [int(idx) for idx in scored_frames]
     positions = [int(idx / fps * 1000) for idx in frames]
     confidence: dict[str, list[float]] = {
-        "background": [_json_float(value) for value in action_scores[scored_frames, 0]],
+        name: [_json_float(value) for value in action_scores[scored_frames, column]]
+        for column, name in enumerate(BACKGROUND_CLASS_NAMES)
     }
     team_confidences: dict[str, dict[str, list[float]]] = {}
     for action_idx, action in enumerate(Action):
-        values = action_scores[scored_frames, action_idx + 1]
+        values = action_scores[scored_frames, action_idx + NUM_BACKGROUND_CLASSES]
         confidence[action.value] = [_json_float(value) for value in values]
         if team_scores is not None:
             team_confidences[action.value] = {
@@ -734,7 +750,7 @@ def score_video(
     if not clips:
         raise ValueError("No clips generated for inference.")
     last_frame = max(frame.original_video_frame_nr for clip in clips for frame in clip.frames)
-    scores = np.zeros((last_frame + 1, NUM_ACTION_CLASSES + 1), dtype=np.float32)
+    scores = np.zeros((last_frame + 1, NUM_HEAD_CLASSES), dtype=np.float32)
     displacement_sums = np.zeros(last_frame + 1, dtype=np.float32)
     counts = np.zeros((last_frame + 1, 1), dtype=np.float32)
 
@@ -782,7 +798,7 @@ def scores_to_predictions(
 
     predictions = []
     for action_idx, action in enumerate(Action):
-        class_scores = scores[:, action_idx + 1]
+        class_scores = scores[:, action_idx + NUM_BACKGROUND_CLASSES]
         min_score = max(threshold, thresholds.get(action.value, threshold))
         candidate_indices = local_peak_indices(class_scores, min_score)
         if candidate_indices.size == 0:
@@ -834,8 +850,9 @@ def reject_background_dominated_spots(
 ) -> list[dict]:
     """Drop a spotted action when background dominates it.
 
-    A spot is rejected when background is higher than ``tr_back`` and the
-    background confidence exceeds the spotted action by more than ``con_dif_tr``.
+    Background is the sum of in-play and dead-ball confidence. A spot is
+    rejected when that sum is higher than ``tr_back`` and exceeds the spotted
+    action by more than ``con_dif_tr``.
     """
     if action_scores is None or action_scores.size == 0:
         return predictions
@@ -843,7 +860,7 @@ def reject_background_dominated_spots(
     kept: list[dict] = []
     for prediction in predictions:
         frame = _frame_for_position(int(prediction["position"]), fps, n_frames)
-        background = float(action_scores[frame, 0])
+        background = float(action_scores[frame, :NUM_BACKGROUND_CLASSES].sum())
         action_confidence = float(
             prediction.get("action_confidence", prediction.get("confidence", 0.0))
         )

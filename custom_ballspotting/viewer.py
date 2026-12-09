@@ -18,6 +18,8 @@ from custom_ballspotting.actions import Action
 # (corner/clearance, shot/save/substitution, block/background).
 _SHORT_NAMES: dict[str, str] = {
     "background": "bg",
+    "in_play_background": "ip",
+    "dead_ball_background": "db",
     Action.PASS.value: "ps",
     Action.PASS_RECEIVED.value: "pr",
     Action.FREE_KICK.value: "fk",

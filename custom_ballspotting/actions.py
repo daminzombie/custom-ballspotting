@@ -92,17 +92,136 @@ ACTION_CLASS_INDEX: dict[str, int] = {
 }
 NUM_ACTION_CLASSES: int = len(ACTION_CLASS_INDEX)
 
+# Head layout: two backgrounds, then one logit per action. Backgrounds are
+# training targets only; inference never emits them as spotted events.
+BACKGROUND_IN_PLAY = 0
+BACKGROUND_DEAD_BALL = 1
+NUM_BACKGROUND_CLASSES = 2
+NUM_HEAD_CLASSES = NUM_BACKGROUND_CLASSES + NUM_ACTION_CLASSES
+BACKGROUND_CLASS_NAMES: tuple[str, ...] = (
+    "in_play_background",
+    "dead_ball_background",
+)
+
+# A stoppage starts at these events. Foul is included because free_kick is the
+# restart that ends it. Save, and a hand interception or recovery, are not
+# here: those stop play only when a goal kick follows them.
+DEAD_BALL_START_ACTIONS: frozenset[Action] = frozenset(
+    {
+        Action.BALL_OUT_OF_PLAY_CLEAR,
+        Action.BALL_OUT_OF_PLAY_DISTANT,
+        Action.GOAL,
+        Action.FOUL,
+    }
+)
+PLAY_RESUME_ACTIONS: frozenset[Action] = frozenset(
+    {
+        Action.GOAL_KICK,
+        Action.FREE_KICK,
+        Action.THROW_IN,
+        Action.CORNER,
+    }
+)
+
 
 def action_to_index(action: Action | str) -> int:
-    """Return the action-head class index for an action (background is 0)."""
-    return ACTION_CLASS_INDEX[Action(action).value] + 1
+    """Return the action-head class index (backgrounds occupy 0 and 1)."""
+    return ACTION_CLASS_INDEX[Action(action).value] + NUM_BACKGROUND_CLASSES
 
 
 def index_to_action(index: int) -> Action | None:
-    """Decode an action-head class index, or None for background / out of range."""
-    if index <= 0 or index > NUM_ACTION_CLASSES:
+    """Decode an action-head class index, or None for either background."""
+    action_index = index - NUM_BACKGROUND_CLASSES
+    if action_index < 0 or action_index >= NUM_ACTION_CLASSES:
         return None
-    return list(Action)[index - 1]
+    return list(Action)[action_index]
+
+
+def _next_labeled_event(annotations: list, index: int):
+    """Next annotation that is not a substitution. Substitution does not change play state."""
+    for follow in annotations[index + 1 :]:
+        if follow.label != Action.SUBSTITUTION:
+            return follow
+    return None
+
+
+def _body_part(ann) -> str:
+    part = getattr(ann, "body_part", None)
+    if not isinstance(part, str):
+        return ""
+    return part.strip().lower()
+
+
+def _keeper_claim_stops_play(ann, follow) -> bool:
+    """A keeper claim stops play only when the next event is a goal kick.
+
+    Save is always a claim. Interception and recovery count only when the
+    recorded body part is the hand.
+    """
+    if follow is None or follow.label != Action.GOAL_KICK:
+        return False
+    if ann.label == Action.SAVE:
+        return True
+    return ann.label in {Action.INTERCEPTION, Action.RECOVERY} and _body_part(ann) == "hand"
+
+
+def dead_ball_frame_intervals(
+    annotations: list,
+    fps: float,
+) -> tuple[tuple[int, int], ...]:
+    """Frame spans where the ball is dead, derived from existing event labels.
+
+    A stop (ball out, goal, foul) opens a dead span on the next frame. The span
+    runs through the end of the video when no restart is present. A set-piece
+    restart closes it, and so does a later live action, so an unlabelled
+    kick-off after a goal does not mark the rest of the video dead.
+
+    A video that begins on a restart, with the stop cut off, is dead from frame
+    0 until that restart. A save, or an interception or recovery played with
+    the hand, opens a stoppage only when the next event is a goal kick.
+    Substitution never starts or ends one.
+    """
+    if not fps or fps != fps or fps <= 0 or fps == float("inf"):
+        fps = 25.0
+    ordered = sorted(annotations, key=lambda ann: (ann.frame_nr(fps), ann.position))
+    intervals: list[tuple[int, int]] = []
+    dead_from: int | None = None
+    seen_live = False
+    for index, ann in enumerate(ordered):
+        frame = ann.frame_nr(fps)
+        if ann.label == Action.SUBSTITUTION:
+            continue
+        if ann.label == Action.SAVE or (
+            ann.label in {Action.INTERCEPTION, Action.RECOVERY} and _body_part(ann) == "hand"
+        ):
+            follow = _next_labeled_event(ordered, index)
+            if _keeper_claim_stops_play(ann, follow) and dead_from is None:
+                dead_from = frame + 1
+            if ann.label == Action.SAVE or _keeper_claim_stops_play(ann, follow):
+                continue
+        if ann.label in DEAD_BALL_START_ACTIONS:
+            if dead_from is None:
+                dead_from = frame + 1
+            continue
+        if ann.label in PLAY_RESUME_ACTIONS:
+            if dead_from is None and not seen_live:
+                dead_from = 0
+            if dead_from is not None:
+                end = frame - 1
+                if end >= dead_from:
+                    intervals.append((dead_from, end))
+                dead_from = None
+            seen_live = True
+            continue
+        if dead_from is not None:
+            end = frame - 1
+            if end >= dead_from:
+                intervals.append((dead_from, end))
+            dead_from = None
+        seen_live = True
+    if dead_from is not None:
+        intervals.append((dead_from, 2**31 - 1))
+    return tuple(intervals)
 
 
 def foreground_column_for_action(action: Action | str) -> int:
