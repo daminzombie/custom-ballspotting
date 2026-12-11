@@ -1,6 +1,6 @@
 """Data-parallel training: one process per GPU, gradients averaged each step.
 
-Launch through ``custom-ballspotting-multi-gpu``. With more than one visible
+Launch through ``custom-ballspotting multi-gpu``. With more than one visible
 GPU that command starts ``torchrun`` itself. Each process trains on its own
 slice of clips. ``DistributedDataParallel`` averages the gradients, so one
 optimizer step matches a single process whose batch is
@@ -470,7 +470,7 @@ def train_model_multi_gpu(
 ) -> str:
     config = config or TrainConfig()
     if str(config.device).startswith("cpu"):
-        raise RuntimeError("custom-ballspotting-multi-gpu trains on CUDA GPUs.")
+        raise RuntimeError("custom-ballspotting multi-gpu trains on CUDA GPUs.")
     rank, world_size, local_rank = _setup_process()
     device = "cuda"
     config.device = device

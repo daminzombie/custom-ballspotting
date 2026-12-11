@@ -103,25 +103,9 @@ BACKGROUND_CLASS_NAMES: tuple[str, ...] = (
     "dead_ball_background",
 )
 
-# A stoppage starts at these events. Foul is included because free_kick is the
-# restart that ends it. Save, and a hand interception or recovery, are not
-# here: those stop play only when a goal kick follows them.
-DEAD_BALL_START_ACTIONS: frozenset[Action] = frozenset(
-    {
-        Action.BALL_OUT_OF_PLAY_CLEAR,
-        Action.BALL_OUT_OF_PLAY_DISTANT,
-        Action.GOAL,
-        Action.FOUL,
-    }
-)
-PLAY_RESUME_ACTIONS: frozenset[Action] = frozenset(
-    {
-        Action.GOAL_KICK,
-        Action.FREE_KICK,
-        Action.THROW_IN,
-        Action.CORNER,
-    }
-)
+# Play-state marks. They are not action classes and never get a head logit.
+PLAY_PAUSE = "pause"
+PLAY_RESUME = "resume"
 
 
 def action_to_index(action: Action | str) -> int:
@@ -137,88 +121,36 @@ def index_to_action(index: int) -> Action | None:
     return list(Action)[action_index]
 
 
-def _next_labeled_event(annotations: list, index: int):
-    """Next annotation that is not a substitution. Substitution does not change play state."""
-    for follow in annotations[index + 1 :]:
-        if follow.label != Action.SUBSTITUTION:
-            return follow
-    return None
-
-
-def _body_part(ann) -> str:
-    part = getattr(ann, "body_part", None)
-    if not isinstance(part, str):
-        return ""
-    return part.strip().lower()
-
-
-def _keeper_claim_stops_play(ann, follow) -> bool:
-    """A keeper claim stops play only when the next event is a goal kick.
-
-    Save is always a claim. Interception and recovery count only when the
-    recorded body part is the hand.
-    """
-    if follow is None or follow.label != Action.GOAL_KICK:
-        return False
-    if ann.label == Action.SAVE:
-        return True
-    return ann.label in {Action.INTERCEPTION, Action.RECOVERY} and _body_part(ann) == "hand"
-
-
 def dead_ball_frame_intervals(
-    annotations: list,
+    marks: list,
     fps: float,
 ) -> tuple[tuple[int, int], ...]:
-    """Frame spans where the ball is dead, derived from existing event labels.
+    """Frame spans labeled dead ball from ``pause`` and ``resume`` marks only.
 
-    A stop (ball out, goal, foul) opens a dead span on the next frame. The span
-    runs through the end of the video when no restart is present. A set-piece
-    restart closes it, and so does a later live action, so an unlabelled
-    kick-off after a goal does not mark the rest of the video dead.
-
-    A video that begins on a restart, with the stop cut off, is dead from frame
-    0 until that restart. A save, or an interception or recovery played with
-    the hand, opens a stoppage only when the next event is a goal kick.
-    Substitution never starts or ends one.
+    The pause frame is included and the resume frame is in play. A video whose
+    first mark is ``resume`` is dead from frame 0 up to that resume. A video
+    that ends after a ``pause`` stays dead through the last frame. Action
+    labels do not open or close these spans.
     """
     if not fps or fps != fps or fps <= 0 or fps == float("inf"):
         fps = 25.0
-    ordered = sorted(annotations, key=lambda ann: (ann.frame_nr(fps), ann.position))
+    ordered = sorted(marks, key=lambda mark: (mark.frame_nr(fps), mark.position))
+    if not ordered:
+        return ()
     intervals: list[tuple[int, int]] = []
-    dead_from: int | None = None
-    seen_live = False
-    for index, ann in enumerate(ordered):
-        frame = ann.frame_nr(fps)
-        if ann.label == Action.SUBSTITUTION:
-            continue
-        if ann.label == Action.SAVE or (
-            ann.label in {Action.INTERCEPTION, Action.RECOVERY} and _body_part(ann) == "hand"
-        ):
-            follow = _next_labeled_event(ordered, index)
-            if _keeper_claim_stops_play(ann, follow) and dead_from is None:
-                dead_from = frame + 1
-            if ann.label == Action.SAVE or _keeper_claim_stops_play(ann, follow):
-                continue
-        if ann.label in DEAD_BALL_START_ACTIONS:
+    dead_from: int | None = 0 if ordered[0].kind == PLAY_RESUME else None
+    for mark in ordered:
+        frame = mark.frame_nr(fps)
+        if mark.kind == PLAY_PAUSE:
             if dead_from is None:
-                dead_from = frame + 1
+                dead_from = frame
             continue
-        if ann.label in PLAY_RESUME_ACTIONS:
-            if dead_from is None and not seen_live:
-                dead_from = 0
-            if dead_from is not None:
-                end = frame - 1
-                if end >= dead_from:
-                    intervals.append((dead_from, end))
-                dead_from = None
-            seen_live = True
+        if dead_from is None:
             continue
-        if dead_from is not None:
-            end = frame - 1
-            if end >= dead_from:
-                intervals.append((dead_from, end))
-            dead_from = None
-        seen_live = True
+        end = frame - 1
+        if end >= dead_from:
+            intervals.append((dead_from, end))
+        dead_from = None
     if dead_from is not None:
         intervals.append((dead_from, 2**31 - 1))
     return tuple(intervals)

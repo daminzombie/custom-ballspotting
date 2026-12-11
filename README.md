@@ -163,7 +163,7 @@ For training, you usually do not need every frame. `radius_seconds=8` keeps fram
 
 ## Config Files
 
-Commands **`extract-frames`**, **`train`**, **`pretrain`**, and **`posttrain`** take a **required** **`--config <json-file>`**. CLI flags on the same invocation override values from that JSON.
+Commands **`extract-frames`**, **`train`**, **`pretrain`**, and **`posttrain`** take a **required** **`--config <json-file>`**. CLI flags on the same invocation override values from that JSON. **`multi-gpu train`**, **`multi-gpu pretrain`**, and **`multi-gpu posttrain`** take the same config and flags; see [Multi-GPU training](#multi-gpu-training).
 
 **`infer-video`** may use **`--config`** alone or combine **`--video_path`** / **`--video_dir`** with **`--model_checkpoint_path`** (and other inference flags) without a config file.
 
@@ -364,6 +364,38 @@ For smaller GPUs, lower batch size and use gradient accumulation:
 
 This keeps the effective batch size similar while reducing GPU memory.
 
+## Multi-GPU training
+
+`multi-gpu` runs one process per visible GPU and averages the gradients. The single-GPU commands above are unchanged. Checkpoints are the same action-only files.
+
+On an 8-GPU machine, post-train with the existing config and set **`--acc_grad_iter 1`**:
+
+```bash
+custom-ballspotting multi-gpu posttrain \
+  --config configs/posttrain_from_custom.example.json \
+  --acc_grad_iter 1
+```
+
+`train` and `pretrain` are the same group:
+
+```bash
+custom-ballspotting multi-gpu train --config configs/pretrain.example.json
+custom-ballspotting multi-gpu pretrain --config configs/pretrain.example.json
+```
+
+The effective batch is **`train_batch_size * gpu_count * acc_grad_iter`**. The example configs use batch **1** and **`acc_grad_iter` 8**, which is an effective batch of 8 on one GPU. On 8 GPUs, **`--acc_grad_iter 1`** keeps that effective batch of 8, so the learning rate in the config still applies. Leaving **`acc_grad_iter`** at 8 on 8 GPUs makes each optimizer step cover 64 clips.
+
+With more than one GPU the command relaunches itself under `torchrun`. **`--nproc_per_node`** uses fewer devices than are visible:
+
+```bash
+custom-ballspotting multi-gpu posttrain \
+  --config configs/posttrain_from_custom.example.json \
+  --acc_grad_iter 1 \
+  --nproc_per_node 4
+```
+
+**`num_workers`** is the DataLoader process count on each GPU. A config value of 4 on 8 GPUs starts 32 decode processes. Validation loss is split across the GPUs. The mAP pass at the end of an epoch still runs on one GPU.
+
 For quick smoke tests:
 
 ```json
@@ -520,7 +552,7 @@ train_model(
 1. Define or update `custom_ballspotting/actions.py`.
 2. Arrange clip folders under **`dataset_root`**: each clip directory contains **`ground_truth.json`** and one **`*.mp4`** (see [Dataset layout](#dataset-layout)).
 3. Extract frames (`extract-frames --config …` with **`dataset_root`** in the JSON).
-4. Posttrain from a strong T-DEED/SoccerNetBall checkpoint (`posttrain --config …`).
+4. Posttrain from a strong T-DEED/SoccerNetBall checkpoint (`posttrain --config …`). On several GPUs use `multi-gpu posttrain` with `--acc_grad_iter 1` ([Multi-GPU training](#multi-gpu-training)).
 5. Run inference on sample videos (`infer-video` with **`--config`** or **`--video_path`** / **`--video_dir`**).
 6. Review false positives/negatives and adjust:
    - annotation quality,

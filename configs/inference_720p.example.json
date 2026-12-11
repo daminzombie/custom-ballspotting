@@ -1,6 +1,6 @@
 {
-  "video_path": "../.data/c82a4193498f4ab4bcf41108dcc66e.mp4",
-  "model_checkpoint_path": "../checkpoints/custom_posttrain_from_custom_20261204_015303/custom_posttrain_from_custom_20261204_015303_best.pt",
+  "video_path": "../.data/1258a5e19f7440619b097982adfc55.mp4",
+  "model_checkpoint_path": "../checkpoints/custom_posttrain_from_custom_20261209_223256/custom_posttrain_from_custom_20261209_223256_best.pt",
   "features_model_name": "regnety_008",
   "output_path": "../predictions/sample_predictions_720p.json",
   "frame_confidence_path": "../predictions/sample_predictions_720p.frame_confidences.json",

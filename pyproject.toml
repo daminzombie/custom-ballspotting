@@ -47,7 +47,6 @@ packages = ["custom_ballspotting"]
 
 [project.scripts]
 custom-ballspotting = "custom_ballspotting.cli:cli"
-custom-ballspotting-multi-gpu = "custom_ballspotting.cli_multi_gpu:cli"
 
 [tool.ruff]
 line-length = 100

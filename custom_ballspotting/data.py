@@ -21,6 +21,8 @@ from custom_ballspotting.actions import (
     Action,
     BACKGROUND_DEAD_BALL,
     BACKGROUND_IN_PLAY,
+    PLAY_PAUSE,
+    PLAY_RESUME,
     action_to_index,
     dead_ball_frame_intervals,
 )
@@ -46,6 +48,17 @@ class Annotation:
 
 
 @dataclasses.dataclass(frozen=True)
+class PlayMark:
+    """A ``pause`` or ``resume`` mark. Not an action class."""
+
+    kind: str
+    position: int
+
+    def frame_nr(self, fps: float) -> int:
+        return int(self.position / 1000 * fps)
+
+
+@dataclasses.dataclass(frozen=True)
 class Frame:
     frame_path: str
     annotation: Annotation | None = None
@@ -59,6 +72,7 @@ class Frame:
 class VideoRecord:
     video_path: str
     annotations: list[Annotation]
+    play_marks: list[PlayMark] = dataclasses.field(default_factory=list)
     video_id: str | None = None
     #: Path fragment ``league/season/match`` for SoccerNet ``mAPevaluateTest`` (ground-truth ZIP).
     #: Set via ``ground_truth.json`` / ``Labels-ball.json`` keys ``soccernet_game_id`` or ``UrlLocal``,
@@ -69,7 +83,7 @@ class VideoRecord:
     def dead_ball_bounds(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """Inclusive frame bounds of dead-ball spans. Computed once per video."""
         fps = self.metadata_fps
-        intervals = dead_ball_frame_intervals(self.annotations, fps if fps and fps > 0 else 25.0)
+        intervals = dead_ball_frame_intervals(self.play_marks, fps if fps and fps > 0 else 25.0)
         return tuple(start for start, _ in intervals), tuple(end for _, end in intervals)
 
     @cached_property
@@ -466,11 +480,19 @@ def annotations_from_ground_truth_payload(
     *,
     skip_unknown_labels: bool = True,
     unknown_labels_acc: set[str] | None = None,
-) -> list[Annotation]:
-    """Parse SoccerNet-style `ground_truth.json` annotations."""
-    out: list[Annotation] = []
+) -> tuple[list[Annotation], list[PlayMark]]:
+    """Parse action events and pause/resume marks from ``ground_truth.json``.
+
+    ``pause`` and ``resume`` are returned separately. They are not action classes.
+    """
+    actions: list[Annotation] = []
+    marks: list[PlayMark] = []
     for item in raw.get("annotations", []):
-        label_raw = item["label"]
+        label_raw = str(item["label"]).strip().lower()
+        pos = int(item["position"])
+        if label_raw in {PLAY_PAUSE, PLAY_RESUME}:
+            marks.append(PlayMark(kind=label_raw, position=pos))
+            continue
         try:
             action = Action(label_raw)
         except ValueError:
@@ -479,14 +501,13 @@ def annotations_from_ground_truth_payload(
                     unknown_labels_acc.add(str(label_raw))
                 continue
             raise
-        pos = int(item["position"])
         body_part = item.get("body_part")
         if isinstance(body_part, str):
             body_part = body_part.strip().lower() or None
         else:
             body_part = None
-        out.append(Annotation(label=action, position=pos, body_part=body_part))
-    return out
+        actions.append(Annotation(label=action, position=pos, body_part=body_part))
+    return actions, marks
 
 
 def video_record_from_clip_dir(
@@ -506,7 +527,7 @@ def video_record_from_clip_dir(
         return None
     with open(labels_path, "r") as f:
         raw = json.load(f)
-    annotations = annotations_from_ground_truth_payload(
+    annotations, play_marks = annotations_from_ground_truth_payload(
         raw,
         unknown_labels_acc=unknown_labels_acc,
     )
@@ -521,6 +542,7 @@ def video_record_from_clip_dir(
     return VideoRecord(
         video_path=mp4,
         annotations=annotations,
+        play_marks=play_marks,
         video_id=video_id,
         soccernet_game_id=game,
     )
