@@ -1,6 +1,6 @@
 {
   "dataset_root": "../.data/turbo_result",
-  "frame_target_width": 796,
-  "frame_target_height": 448,
+  "frame_target_width": 1280,
+  "frame_target_height": 720,
   "radius_seconds": 8
 }

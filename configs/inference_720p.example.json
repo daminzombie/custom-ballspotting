@@ -5,7 +5,7 @@
   "output_path": "../predictions/sample_predictions_720p.json",
   "frame_confidence_path": "../predictions/sample_predictions_720p.frame_confidences.json",
   "overlap": 68,
-  "frame_target_width": 796,
-  "frame_target_height": 448,
+  "frame_target_width": 1280,
+  "frame_target_height": 720,
   "val_batch_size": 2
 }
