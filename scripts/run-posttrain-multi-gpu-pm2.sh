@@ -27,9 +27,9 @@ CONFIG="${REPO_ROOT}/configs/posttrain_from_custom.example.json"
 export PYTHONUNBUFFERED=1
 
 if [[ -x "${REPO_ROOT}/.venv/bin/custom-ballspotting" ]]; then
-  exec "${REPO_ROOT}/.venv/bin/custom-ballspotting" posttrain --config "${CONFIG}" --acc_grad_iter 4 --nproc_per_node 2
+  exec "${REPO_ROOT}/.venv/bin/custom-ballspotting" multi-gpu posttrain --config "${CONFIG}" --acc_grad_iter 4 --nproc_per_node 2
 elif command -v custom-ballspotting >/dev/null 2>&1; then
-  exec custom-ballspotting posttrain --config "${CONFIG}" --acc_grad_iter 4 --nproc_per_node 2
+  exec custom-ballspotting multi-gpu posttrain --config "${CONFIG}" --acc_grad_iter 4 --nproc_per_node 2
 else
   echo "custom-ballspotting not found. Activate .venv or: pip install -e ." >&2
   exit 1
