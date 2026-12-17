@@ -10,9 +10,10 @@ import socketserver
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 from custom_ballspotting.actions import Action
+from custom_ballspotting.data import FRAME_BUNDLE_SUFFIX, open_frame_bundle, read_bundle_index
 
 # Timeline and confidence-bar abbreviations. First-letter initials collide
 # (corner/clearance, shot/save/substitution, block/background).
@@ -55,23 +56,38 @@ def frames_dir_for(video_path: str) -> Path:
     return video.parent / f".frames_{video.name}"
 
 
-def frame_count(frames_dir: Path) -> int:
-    """Highest extracted frame index plus one. Frame files are numbered from 0."""
+def frame_bundle_for(video_path: str) -> Path:
+    """Single-file frame bundle written beside the source video."""
+    return Path(str(frames_dir_for(video_path)) + FRAME_BUNDLE_SUFFIX)
+
+
+def saved_frame_numbers(frames_dir: Path, bundle: Path | None = None) -> list[int]:
+    """Frame numbers that have a JPEG. Stride extraction does not store every number."""
+    if bundle is not None and bundle.is_file():
+        numbers = [int(frame_nr) for frame_nr, _offset, _length in read_bundle_index(str(bundle))]
+        if not numbers:
+            raise FileNotFoundError(f"No frames in {bundle}")
+        numbers.sort()
+        return numbers
     if not frames_dir.is_dir():
         raise FileNotFoundError(
             f"Extracted frames not found at {frames_dir}. "
             "Run inference (it extracts every frame) before opening the viewer."
         )
-    highest = -1
-    for path in frames_dir.glob("*.jpg"):
-        if path.stem.isdigit():
-            highest = max(highest, int(path.stem))
-    if highest < 0:
+    numbers = [int(path.stem) for path in frames_dir.glob("*.jpg") if path.stem.isdigit()]
+    if not numbers:
         raise FileNotFoundError(f"No frame images in {frames_dir}")
-    return highest + 1
+    numbers.sort()
+    return numbers
 
 
-def review_payload(predictions_path: str) -> tuple[dict, Path]:
+def _contiguous(numbers: list[int]) -> bool:
+    if not numbers or numbers[0] != 0:
+        return False
+    return all(right == left + 1 for left, right in zip(numbers, numbers[1:]))
+
+
+def review_payload(predictions_path: str) -> tuple[dict, Path, Path | None]:
     """Load a predictions JSON and the extracted frames for its video."""
     with open(predictions_path, encoding="utf-8") as handle:
         document = json.load(handle)
@@ -81,7 +97,11 @@ def review_payload(predictions_path: str) -> tuple[dict, Path]:
             f"Prediction file has no readable video_path: {video_path!r}"
         )
     frames_dir = frames_dir_for(video_path)
-    count = frame_count(frames_dir)
+    bundle = frame_bundle_for(video_path)
+    bundle_path = bundle if bundle.is_file() else None
+    numbers = saved_frame_numbers(frames_dir, bundle_path)
+    count = numbers[-1] + 1
+    contiguous = _contiguous(numbers)
     fps = float(document.get("fps") or 25.0)
     events = []
     for prediction in document.get("predictions") or []:
@@ -103,10 +123,24 @@ def review_payload(predictions_path: str) -> tuple[dict, Path]:
         "fps": fps,
         "video_path": video_path,
         "frame_count": count,
+        "saved_frames": len(numbers),
         "events": events,
         "frame_confidences": frame_confidence_table(predictions_path),
     }
-    return payload, frames_dir
+    if not contiguous:
+        payload["frame_numbers"] = numbers
+    payload["view_token"] = _view_token(video_path, bundle_path, frames_dir)
+    return payload, frames_dir, bundle_path
+
+
+def _view_token(video_path: str, bundle: Path | None, frames_dir: Path) -> str:
+    """Changes when the clip or its saved frames change, so the browser cannot reuse another video."""
+    source = bundle if bundle is not None and bundle.is_file() else frames_dir
+    try:
+        stamp = source.stat().st_mtime_ns
+    except OSError:
+        stamp = 0
+    return f"{Path(video_path).stem}-{stamp}"
 
 
 def _bare_cell(text: str) -> str:
@@ -144,7 +178,7 @@ def frame_confidence_table(predictions_path: str) -> dict:
 
 def serve_predictions(predictions_path: str, port: int = 8765, open_browser: bool = True) -> None:
     """Serve the spotting viewer until the process is stopped."""
-    payload, frames_dir = review_payload(predictions_path)
+    payload, frames_dir, bundle_path = review_payload(predictions_path)
     body = json.dumps(payload).encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
@@ -159,23 +193,29 @@ def serve_predictions(predictions_path: str, port: int = 8765, open_browser: boo
             if path == "/api/predictions":
                 self._send(200, "application/json", body)
                 return
-            frame_path = self._frame_file(path)
-            if frame_path is not None:
-                self._send(200, "image/jpeg", frame_path.read_bytes(), cache=True)
+            frame_bytes = self._frame_bytes(path)
+            if frame_bytes is not None:
+                self._send(200, "image/jpeg", frame_bytes, cache=True)
                 return
             self._send(404, "text/plain; charset=utf-8", b"Not found")
 
-        def _frame_file(self, path: str) -> Path | None:
+        def _frame_bytes(self, path: str) -> bytes | None:
             prefix = "/frame/"
             if not path.startswith(prefix) or not path.endswith(".jpg"):
                 return None
             stem = path[len(prefix):-4]
             if not stem.isdigit():
                 return None
-            file_path = frames_dir / f"{int(stem)}.jpg"
+            frame_nr = int(stem)
+            if bundle_path is not None:
+                try:
+                    return open_frame_bundle(str(bundle_path)).read_jpeg(frame_nr)
+                except KeyError:
+                    return None
+            file_path = frames_dir / f"{frame_nr}.jpg"
             if not file_path.is_file():
                 return None
-            return file_path
+            return file_path.read_bytes()
 
         def _send(self, status: int, content_type: str, data: bytes, cache: bool = False) -> None:
             self.send_response(status)
@@ -183,6 +223,8 @@ def serve_predictions(predictions_path: str, port: int = 8765, open_browser: boo
             self.send_header("Content-Length", str(len(data)))
             if cache:
                 self.send_header("Cache-Control", "private, max-age=86400")
+            else:
+                self.send_header("Cache-Control", "no-store")
             self.end_headers()
             try:
                 self.wfile.write(data)
@@ -203,12 +245,14 @@ def serve_predictions(predictions_path: str, port: int = 8765, open_browser: boo
             self.server_port = port
 
     server = ViewerServer(("127.0.0.1", port), Handler)
-    url = f"http://127.0.0.1:{port}/"
+    url = f"http://127.0.0.1:{port}/?v={quote(payload['view_token'])}"
     print(f"Action spotting viewer at {url}")
-    print(f"Frames: {frames_dir} ({payload['frame_count']})")
+    frame_store = bundle_path if bundle_path is not None else frames_dir
+    skipped = payload["frame_count"] - payload["saved_frames"]
+    print(f"Frames: {frame_store} ({payload['saved_frames']} saved, {skipped} skipped)")
     print(f"Spotted actions: {len(payload['events'])}")
     if open_browser:
-        webbrowser.open(url)
+        webbrowser.open(url, new=1)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

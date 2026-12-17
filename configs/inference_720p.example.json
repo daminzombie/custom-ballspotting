@@ -1,5 +1,5 @@
 {
-  "video_path": "../.data/92972799d91f4a74b3652b0c701b05.mp4",
+  "video_path": "../.data/c82a4193498f4ab4bcf41108dcc66e.mp4",
   "model_checkpoint_path": "../checkpoints/custom_posttrain_from_custom_20261216_232938/custom_posttrain_from_custom_20261216_232938_best.pt",
   "features_model_name": "regnety_008",
   "output_path": "../predictions/sample_predictions_720p.json",

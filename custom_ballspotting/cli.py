@@ -10,7 +10,7 @@ from custom_ballspotting.config import (
     resolve_config_path,
 )
 from custom_ballspotting.checkpoints import render_checkpoint_path
-from custom_ballspotting.data import find_first_mp4, load_dataset_records
+from custom_ballspotting.data import extract_dataset_frames, find_first_mp4, load_dataset_records
 from custom_ballspotting.inference import infer_video as infer_video_fn, infer_video_param_names
 from custom_ballspotting.training import TrainConfig, train_from_dataset
 
@@ -27,6 +27,18 @@ def cli():
 @click.option("--frame_target_height", type=int, default=None)
 @click.option("--radius_seconds", type=int, default=None)
 @click.option("--save_all", type=bool, default=None)
+@click.option(
+    "--jobs",
+    type=int,
+    default=None,
+    help="Videos to extract at once. Default is 1. More than one shares the disk and usually finishes slower.",
+)
+@click.option(
+    "--write_workers",
+    type=int,
+    default=None,
+    help="Resize and JPEG threads per video. Default is 8 for one video, otherwise cores divided across jobs.",
+)
 def extract_frames(
     config_path: str,
     stride: int | None,
@@ -34,6 +46,8 @@ def extract_frames(
     frame_target_height: int | None,
     radius_seconds: int | None,
     save_all: bool | None,
+    jobs: int | None,
+    write_workers: int | None,
 ):
     values = merge_values(
         load_json_config(config_path),
@@ -43,17 +57,21 @@ def extract_frames(
             "frame_target_height": frame_target_height,
             "radius_seconds": radius_seconds,
             "save_all": save_all,
+            "jobs": jobs,
+            "write_workers": write_workers,
         },
     )
     dataset_root = resolve_config_path(_required(values, "dataset_root"), config_path)
-    for record in load_dataset_records(dataset_root):
-        record.extract_frames(
-            stride=values.get("stride", 2),
-            target_width=values.get("frame_target_width", 1280),
-            target_height=values.get("frame_target_height", 720),
-            radius_seconds=values.get("radius_seconds"),
-            save_all=values.get("save_all", False),
-        )
+    extract_dataset_frames(
+        load_dataset_records(dataset_root),
+        stride=values.get("stride", 2),
+        target_width=values.get("frame_target_width", 1280),
+        target_height=values.get("frame_target_height", 720),
+        radius_seconds=values.get("radius_seconds"),
+        save_all=values.get("save_all", False),
+        jobs=values.get("jobs"),
+        write_workers=values.get("write_workers"),
+    )
 
 
 def _train_options(command):

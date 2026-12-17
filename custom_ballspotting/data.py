@@ -1,11 +1,16 @@
 import bisect
 import dataclasses
 import json
+import multiprocessing
 import os
 import random
+import shutil
+import struct
+import threading
 import time
 import warnings
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from functools import cached_property
 from pathlib import Path
 from typing import Iterable
@@ -34,6 +39,15 @@ from custom_ballspotting.augmentations import (
 
 GROUND_TRUTH_JSON = "ground_truth.json"
 SOCCERNET_BALL_LABELS_JSON = "Labels-ball.json"
+# One file per video. Thousands of individual JPEGs make a single disk spend its
+# time creating files; a sequential bundle keeps the drive writing data.
+FRAME_BUNDLE_SUFFIX = ".cbjf"
+_BUNDLE_MAGIC = b"CBJF"
+_BUNDLE_HEADER = struct.Struct("<4sIIQ")  # magic, version, count, index_offset
+_BUNDLE_ENTRY = struct.Struct("<IQI")  # frame_nr, offset, length
+_JPEG_QUALITY = 95
+_bundle_cache: dict[str, "_FrameBundle"] = {}
+_bundle_cache_lock = threading.Lock()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -62,9 +76,13 @@ class PlayMark:
 class Frame:
     frame_path: str
     annotation: Annotation | None = None
+    #: Set when ``frame_path`` is a frame bundle rather than ``{frame}.jpg``.
+    frame_nr: int | None = None
 
     @property
     def original_video_frame_nr(self) -> int:
+        if self.frame_nr is not None:
+            return self.frame_nr
         return int(Path(self.frame_path).stem)
 
 
@@ -95,9 +113,45 @@ class VideoRecord:
             capture.release()
 
     @cached_property
+    def frame_count(self) -> int:
+        capture = cv2.VideoCapture(self.video_path)
+        try:
+            return max(0, int(capture.get(cv2.CAP_PROP_FRAME_COUNT)))
+        finally:
+            capture.release()
+
+    @cached_property
     def frames_path(self) -> str:
         base = os.path.basename(self.video_path)
         return os.path.join(os.path.dirname(self.video_path), f".frames_{base}")
+
+    @cached_property
+    def bundle_path(self) -> str:
+        return self.frames_path + FRAME_BUNDLE_SUFFIX
+
+    def has_extracted_frames(self) -> bool:
+        return os.path.isfile(self.bundle_path) or os.path.isdir(self.frames_path)
+
+    def saved_frame_numbers(self) -> list[int]:
+        """Frame numbers actually stored, in order. Stride extraction leaves gaps."""
+        if os.path.isfile(self.bundle_path) and _bundle_is_complete(self.bundle_path):
+            return [int(frame_nr) for frame_nr, _offset, _length in read_bundle_index(self.bundle_path)]
+        if not os.path.isdir(self.frames_path):
+            return []
+        numbers = [
+            int(path.stem)
+            for path in Path(self.frames_path).glob("*.jpg")
+            if path.stem.isdigit()
+        ]
+        numbers.sort()
+        return numbers
+
+    def frames_are_contiguous(self) -> bool:
+        """True when every frame from 0 through the last saved frame is stored."""
+        numbers = self.saved_frame_numbers()
+        if not numbers or numbers[0] != 0:
+            return False
+        return all(right == left + 1 for left, right in zip(numbers, numbers[1:]))
 
     def play_video(self):
         capture = cv2.VideoCapture(self.video_path)
@@ -118,8 +172,9 @@ class VideoRecord:
         radius_seconds: int | None = None,
         save_all: bool = False,
         write_workers: int = 8,
-    ):
-        os.makedirs(self.frames_path, exist_ok=True)
+        show_progress: bool = True,
+        progress_position: int | None = None,
+    ) -> int:
         forced_frames = {ann.frame_nr(self.metadata_fps) for ann in self.annotations}
         if radius_seconds is not None:
             radius = int(radius_seconds * self.metadata_fps)
@@ -129,35 +184,113 @@ class VideoRecord:
             forced_frames = expanded
 
         label = self.video_id or Path(self.video_path).stem
-        frames_path = self.frames_path
+        workers = max(1, write_workers)
 
-        def _resize_and_write(frame_nr: int, frame) -> None:
+        def keep(frame_nr: int) -> bool:
+            return save_all or frame_nr % stride == 0 or frame_nr in forced_frames
+
+        frames = self._grab_frames(keep)
+        if show_progress:
+            total = self.frame_count
+            frames = tqdm(
+                frames,
+                total=total or None,
+                desc=f"extracting {label}",
+                unit="frame",
+                position=0 if progress_position is None else progress_position,
+                leave=True,
+                mininterval=0.2,
+                dynamic_ncols=True,
+            )
+
+        return self._write_frame_bundle(
+            frames,
+            workers=workers,
+            target_width=target_width,
+            target_height=target_height,
+        )
+
+    def _write_frame_bundle(self, frames, *, workers: int, target_width: int, target_height: int) -> int:
+        """Append every JPEG to one file, in frame order, from a single writer."""
+        final_path = self.bundle_path
+        tmp_path = f"{final_path}.{os.getpid()}.partial"
+        _remove_stale_partials(final_path)
+        encode_params = [int(cv2.IMWRITE_JPEG_QUALITY), _JPEG_QUALITY]
+
+        def _encode(frame_nr: int, frame):
             resized = resize_frame(frame, target_height=target_height, target_width=target_width)
-            if not cv2.imwrite(os.path.join(frames_path, f"{frame_nr}.jpg"), resized):
-                raise RuntimeError(f"Failed to save frame {frame_nr} for {self.video_path}")
+            ok, encoded = cv2.imencode(".jpg", resized, encode_params)
+            if not ok:
+                raise RuntimeError(f"Failed to encode frame {frame_nr} for {self.video_path}")
+            return frame_nr, encoded
 
-        # Decode is sequential (H.264 requires it). cv2.resize and cv2.imwrite both
-        # release the GIL, so write_workers threads give real CPU parallelism and
-        # overlap with the next cap.read() call, making resize+write nearly free.
-        futures = []
-        with ThreadPoolExecutor(max_workers=write_workers) as pool:
-            for frame_nr, frame in tqdm(
-                enumerate(self.play_video()), desc=f"extracting {label}"
-            ):
-                if not save_all and frame_nr % stride != 0 and frame_nr not in forced_frames:
-                    continue
-                futures.append(pool.submit(_resize_and_write, frame_nr, frame))
+        index: list[tuple[int, int, int]] = []
+        pending: deque = deque()
+        saved = 0
+        max_pending = workers * 2
+        try:
+            with open(tmp_path, "w+b", buffering=8 * 1024 * 1024) as handle:
+                handle.write(b"\0" * _BUNDLE_HEADER.size)
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    for frame_nr, frame in frames:
+                        if frame is None:
+                            continue
+                        pending.append(pool.submit(_encode, frame_nr, frame))
+                        saved += 1
+                        _write_ready_frames(handle, pending, index, wait_for_head=False)
+                        if len(pending) >= max_pending:
+                            _write_ready_frames(handle, pending, index, wait_for_head=True)
+                while pending:
+                    _write_ready_frames(handle, pending, index, wait_for_head=True)
+                _finish_frame_bundle(handle, index)
+            _publish_bundle(tmp_path, final_path)
+        except Exception:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+            raise
+        return saved
 
-            for fut in futures:
-                fut.result()
+    def _grab_frames(self, keep):
+        """Decode in order. Copy a frame out only when it will be saved.
+
+        ``grab`` advances the decoder. ``retrieve`` is the expensive copy into
+        a BGR image, so skipped frames never pay for it.
+        """
+        capture = cv2.VideoCapture(self.video_path)
+        try:
+            frame_nr = 0
+            while True:
+                if not capture.grab():
+                    break
+                frame = None
+                if keep(frame_nr):
+                    ok, frame = capture.retrieve()
+                    if not ok:
+                        break
+                yield frame_nr, frame
+                frame_nr += 1
+        finally:
+            capture.release()
 
     @property
     def frames(self) -> list[Frame]:
-        if not os.path.exists(self.frames_path):
-            raise FileNotFoundError(f"Frames missing at {self.frames_path}; extract first.")
         annotations_by_frame = {
             ann.frame_nr(self.metadata_fps): ann for ann in self.annotations
         }
+        bundle = self.bundle_path
+        if os.path.isfile(bundle):
+            return [
+                Frame(
+                    frame_path=bundle,
+                    annotation=annotations_by_frame.get(frame_nr),
+                    frame_nr=frame_nr,
+                )
+                for frame_nr, _offset, _length in read_bundle_index(bundle)
+            ]
+        if not os.path.isdir(self.frames_path):
+            raise FileNotFoundError(f"Frames missing at {bundle}; extract first.")
         frame_files = sorted(
             os.listdir(self.frames_path), key=lambda name: int(Path(name).stem)
         )
@@ -285,16 +418,34 @@ class TDeedClip:
         _mark_dead_ball_background(clip, action_label_ids)
         label_done_t = time.perf_counter()
 
-        def load_image(path: str):
-            img = torchvision.io.read_image(path)
+        def decode_blob(blob: bytes):
+            encoded = torch.frombuffer(bytearray(blob), dtype=torch.uint8)
+            img = torchvision.io.decode_jpeg(encoded)
             return hflip(img) if flip else img
 
-        frame_paths = [frame.frame_path for frame in clip.frames]
+        def load_jpeg_file(frame: Frame):
+            img = torchvision.io.read_image(frame.frame_path)
+            return hflip(img) if flip else img
+
+        paths = [frame.frame_path for frame in clip.frames]
+        bundle_path = paths[0] if paths else ""
+        use_bundle = bool(paths) and bundle_path.endswith(FRAME_BUNDLE_SUFFIX) and all(
+            path == bundle_path for path in paths
+        )
+        if use_bundle:
+            blobs = open_frame_bundle(bundle_path).read_jpegs(
+                [frame.original_video_frame_nr for frame in clip.frames]
+            )
+            work = blobs
+            load = decode_blob
+        else:
+            work = clip.frames
+            load = load_jpeg_file
         if image_executor is None:
             with ThreadPoolExecutor() as executor:
-                imgs = list(executor.map(load_image, frame_paths))
+                imgs = list(executor.map(load, work))
         else:
-            imgs = list(image_executor.map(load_image, frame_paths))
+            imgs = list(image_executor.map(load, work))
         read_done_t = time.perf_counter()
         clip_tensor = torch.stack(imgs, dim=0)
         stack_done_t = time.perf_counter()
@@ -582,6 +733,277 @@ def load_dataset_records(
             stacklevel=2,
         )
     return records
+
+
+class _FrameBundle:
+    """Random-access reader for one sequential JPEG bundle."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.entries = {
+            frame_nr: (offset, length) for frame_nr, offset, length in read_bundle_index(path)
+        }
+        self._handle = open(path, "rb")
+        self._lock = threading.Lock()
+
+    def close(self) -> None:
+        with self._lock:
+            self._handle.close()
+
+    def read_jpeg(self, frame_nr: int) -> bytes:
+        return self.read_jpegs([frame_nr])[0]
+
+    def read_jpegs(self, frame_nrs: list[int]) -> list[bytes]:
+        """Read many frames in file order under one lock."""
+        located: list[tuple[int, int, int]] = []
+        for index, frame_nr in enumerate(frame_nrs):
+            try:
+                offset, length = self.entries[frame_nr]
+            except KeyError as exc:
+                raise KeyError(f"Frame {frame_nr} is not in {self.path}") from exc
+            located.append((offset, length, index))
+        located.sort()
+        out: list[bytes] = [b""] * len(frame_nrs)
+        with self._lock:
+            for offset, length, index in located:
+                self._handle.seek(offset)
+                data = self._handle.read(length)
+                if len(data) != length:
+                    raise RuntimeError(f"Short read in {self.path}")
+                out[index] = data
+        return out
+
+
+def _bundle_is_complete(path: str) -> bool:
+    if not os.path.isfile(path):
+        return False
+    try:
+        return len(read_bundle_index(path)) > 0
+    except (OSError, ValueError):
+        return False
+
+
+def read_bundle_index(path: str) -> list[tuple[int, int, int]]:
+    with open(path, "rb") as handle:
+        header = handle.read(_BUNDLE_HEADER.size)
+        if len(header) != _BUNDLE_HEADER.size:
+            raise ValueError(f"Truncated frame bundle: {path}")
+        magic, version, count, index_offset = _BUNDLE_HEADER.unpack(header)
+        if magic != _BUNDLE_MAGIC or version != 1:
+            raise ValueError(f"Unrecognized frame bundle: {path}")
+        handle.seek(index_offset)
+        blob = handle.read(count * _BUNDLE_ENTRY.size)
+    if len(blob) != count * _BUNDLE_ENTRY.size:
+        raise ValueError(f"Truncated frame index: {path}")
+    return list(_BUNDLE_ENTRY.iter_unpack(blob))
+
+
+def open_frame_bundle(path: str) -> _FrameBundle:
+    with _bundle_cache_lock:
+        bundle = _bundle_cache.get(path)
+        if bundle is None:
+            bundle = _FrameBundle(path)
+            _bundle_cache[path] = bundle
+        return bundle
+
+
+def _write_ready_frames(handle, pending: deque, index: list, *, wait_for_head: bool) -> None:
+    """Append encoded JPEGs in frame order. One sequential write, no extra copy."""
+    while pending:
+        fut = pending[0]
+        if not fut.done() and not wait_for_head:
+            break
+        frame_nr, encoded = fut.result()
+        offset = handle.tell()
+        handle.write(encoded)
+        index.append((frame_nr, offset, int(encoded.nbytes)))
+        pending.popleft()
+        wait_for_head = False
+
+
+def _remove_stale_partials(final_path: str) -> None:
+    """Drop leftover temp bundles from an interrupted run when nothing holds them."""
+    parent = Path(final_path).parent
+    name = Path(final_path).name
+    for path in parent.glob(f"{name}.*.partial"):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    legacy = Path(final_path + ".partial")
+    try:
+        legacy.unlink()
+    except OSError:
+        pass
+
+
+def _close_cached_bundle(path: str) -> None:
+    with _bundle_cache_lock:
+        bundle = _bundle_cache.pop(path, None)
+    if bundle is not None:
+        bundle.close()
+
+
+def _publish_bundle(src: str, dst: str) -> None:
+    """Move a finished bundle into place.
+
+    Windows often keeps a new file open for a moment (Defender, the search
+    indexer, the viewer). Renaming fails while that handle is open, so retry,
+    then copy the bytes into the final path if the temp file still cannot be renamed.
+    """
+    _close_cached_bundle(dst)
+    last_error: PermissionError | None = None
+    delay = 0.05
+    for _attempt in range(12):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_error = exc
+            time.sleep(delay)
+            delay = min(delay * 1.5, 0.4)
+    try:
+        shutil.copyfile(src, dst)
+    except OSError as exc:
+        raise PermissionError(
+            f"Could not publish frame bundle {dst}. Another program still has the new file open."
+        ) from exc
+    try:
+        os.remove(src)
+    except OSError:
+        pass
+    if last_error is not None and not os.path.isfile(dst):
+        raise last_error
+
+
+def _finish_frame_bundle(handle, index: list[tuple[int, int, int]]) -> None:
+    handle.flush()
+    index_offset = handle.tell()
+    for frame_nr, offset, length in index:
+        handle.write(_BUNDLE_ENTRY.pack(frame_nr, offset, length))
+    handle.flush()
+    handle.seek(0)
+    handle.write(_BUNDLE_HEADER.pack(_BUNDLE_MAGIC, 1, len(index), index_offset))
+    handle.flush()
+
+
+def resolve_extract_parallelism(
+    n_videos: int,
+    jobs: int | None,
+    write_workers: int | None,
+) -> tuple[int, int]:
+    """Pick process count and per-video encode threads.
+
+    One video at a time is the default. A single decode already runs near the
+    speed of this machine, and several matches writing at once fill the disk
+    cache and then stall. Pass ``jobs`` to overlap videos anyway.
+    """
+    cpus = os.cpu_count() or 1
+    if n_videos <= 0:
+        return 1, 1
+    if jobs is None or jobs <= 0:
+        resolved_jobs = 1
+    else:
+        resolved_jobs = max(1, min(n_videos, jobs))
+    if write_workers is None or write_workers <= 0:
+        resolved_workers = 8 if resolved_jobs == 1 else max(1, cpus // resolved_jobs)
+    else:
+        resolved_workers = max(1, write_workers)
+    return resolved_jobs, resolved_workers
+
+
+def _init_extract_progress(lock) -> None:
+    tqdm.set_lock(lock)
+
+
+def _extract_one_video(task: tuple[VideoRecord, dict]) -> str:
+    record, kwargs = task
+    label = record.video_id or Path(record.video_path).stem
+    kwargs = dict(kwargs)
+    opencv_threads = kwargs.pop("opencv_threads", None)
+    if opencv_threads:
+        cv2.setNumThreads(int(opencv_threads))
+    show_progress = kwargs.get("show_progress", True)
+    if not show_progress:
+        print(f"extracting {label}", flush=True)
+    started = time.perf_counter()
+    saved = record.extract_frames(**kwargs)
+    elapsed = time.perf_counter() - started
+    message = f"done {label} frames={saved} elapsed={elapsed:.0f}s"
+    if show_progress:
+        tqdm.write(message)
+    else:
+        print(message, flush=True)
+    return label
+
+
+def extract_dataset_frames(
+    records: list[VideoRecord],
+    *,
+    stride: int = 2,
+    target_width: int = 1280,
+    target_height: int = 720,
+    radius_seconds: int | None = None,
+    save_all: bool = False,
+    jobs: int | None = None,
+    write_workers: int | None = None,
+) -> None:
+    """Extract frames for every video.
+
+    Each match is written as one sequential file. Videos are extracted one at
+    a time unless ``jobs`` is set.
+    """
+    if not records:
+        print("No videos to extract.", flush=True)
+        return
+    pending: list[VideoRecord] = []
+    for record in records:
+        label = record.video_id or Path(record.video_path).stem
+        if _bundle_is_complete(record.bundle_path):
+            print(f"skip {label} (bundle exists)", flush=True)
+            continue
+        pending.append(record)
+    if not pending:
+        print("Every video already has a frame bundle.", flush=True)
+        return
+    resolved_jobs, resolved_workers = resolve_extract_parallelism(
+        len(pending), jobs, write_workers
+    )
+    kwargs = {
+        "stride": stride,
+        "target_width": target_width,
+        "target_height": target_height,
+        "radius_seconds": radius_seconds,
+        "save_all": save_all,
+        "write_workers": resolved_workers,
+        "show_progress": True,
+    }
+    if resolved_jobs > 1:
+        kwargs["opencv_threads"] = 1
+    process_word = "process" if resolved_jobs == 1 else "processes"
+    thread_word = "thread" if resolved_workers == 1 else "threads"
+    print(
+        f"Extracting {len(pending)} videos on {resolved_jobs} {process_word} "
+        f"({resolved_workers} resize {thread_word} each)",
+        flush=True,
+    )
+    tasks = [
+        (record, {**kwargs, "progress_position": index})
+        for index, record in enumerate(pending)
+    ]
+    if resolved_jobs == 1:
+        for task in tasks:
+            _extract_one_video(task)
+        return
+    context = multiprocessing.get_context("spawn")
+    with ProcessPoolExecutor(
+        max_workers=resolved_jobs,
+        mp_context=context,
+        initializer=_init_extract_progress,
+        initargs=(context.RLock(),),
+    ) as pool:
+        for _label in pool.map(_extract_one_video, tasks, chunksize=1):
+            pass
 
 
 def build_clips(

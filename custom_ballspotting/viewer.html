@@ -24,9 +24,15 @@
       color: var(--text);
       font: 14px/1.4 "Segoe UI", sans-serif;
     }
+    html, body { height: 100%; }
+    body { overflow: hidden; }
     main {
       width: min(1650px, calc(100vw - 32px));
-      margin: 20px auto var(--text-line);
+      height: 100vh;
+      margin: 0 auto;
+      padding: 12px 0;
+      display: flex;
+      flex-direction: column;
     }
     h1 {
       margin: 0 0 12px;
@@ -35,14 +41,19 @@
     }
     .screen {
       position: relative;
+      flex: 1 1 auto;
+      min-height: 0;
       background: #000;
       border-radius: 10px;
       overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
     }
     #frame {
       display: block;
       width: 100%;
-      max-height: calc(69vh - var(--text-line) - 64px);
+      height: 100%;
       object-fit: contain;
       background: #000;
     }
@@ -75,23 +86,70 @@
       font-variant-numeric: tabular-nums;
     }
     .timeline {
-      position: relative;
       background: var(--panel);
       border: 1px solid var(--line);
       border-radius: 10px;
-      padding: calc(12px * var(--tl)) 28px calc(8px * var(--tl));
-      cursor: pointer;
+      padding: 10px 12px 12px;
     }
     .timeline:focus {
       outline: 1px solid #c5d4b8;
       outline-offset: 2px;
     }
-    #scale {
+    .band {
+      display: grid;
+      grid-template-columns: 52px minmax(0, 1fr);
+      gap: 8px;
+      align-items: stretch;
+    }
+    .band + .band { margin-top: 8px; }
+    .band-label {
+      display: flex;
+      align-items: center;
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 750;
+      letter-spacing: 0.06em;
+    }
+    .all-scale {
       position: relative;
+      height: 28px;
+      background: #10140e;
+      border-radius: 4px;
+      cursor: pointer;
+      overflow: hidden;
+    }
+    #all-window {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      min-width: 6px;
+      background: rgba(244, 247, 239, 0.14);
+      box-shadow: inset 0 0 0 1px rgba(244, 247, 239, 0.45);
+      pointer-events: none;
+      z-index: 0;
+    }
+    #all-bars {
+      position: absolute;
+      inset: 0;
+      z-index: 1;
+      pointer-events: none;
+    }
+    .all-bar {
+      position: absolute;
+      top: 3px;
+      bottom: 3px;
+      width: 2px;
+      transform: translateX(-1px);
+      background: var(--color);
+    }
+    #view-scale {
+      position: relative;
+      min-height: 88px;
+      cursor: pointer;
     }
     #frame-marks {
       position: absolute;
-      inset: 0;
+      inset: 0 0 18px;
       pointer-events: none;
       z-index: 0;
     }
@@ -100,15 +158,7 @@
       top: 0;
       bottom: 0;
       width: 1px;
-      background: rgba(231, 238, 223, 0.55);
-    }
-    .frame-mark span {
-      position: absolute;
-      top: 0;
-      left: 3px;
-      color: var(--muted);
-      font-size: 10px;
-      white-space: nowrap;
+      background: rgba(231, 238, 223, 0.28);
     }
     #markers {
       position: relative;
@@ -147,15 +197,7 @@
       font-weight: 650;
     }
     .marker.active .tag { outline: 2px solid #fff; }
-    .track {
-      position: relative;
-      height: calc(10px * var(--tl));
-      margin-top: calc(8px * var(--tl));
-      border-radius: 99px;
-      background: #2a3424;
-      cursor: pointer;
-    }
-    #playhead {
+    .playhead {
       position: absolute;
       top: 0;
       bottom: 0;
@@ -167,21 +209,26 @@
     }
     #ruler {
       position: relative;
-      height: calc(22px * var(--tl));
-      margin-top: calc(8px * var(--tl));
+      height: 16px;
+      margin-top: 2px;
       color: var(--muted);
       font-size: 11px;
+      font-variant-numeric: tabular-nums;
     }
     .tick {
       position: absolute;
       top: 0;
       transform: translateX(-50%);
+      white-space: nowrap;
     }
+    .tick.edge-start { transform: none; }
+    .tick.edge-end { transform: translateX(-100%); }
     .confidence-bars {
       display: flex;
+      flex: 0 0 112px;
       align-items: stretch;
       gap: 4px;
-      height: 124px;
+      height: 112px;
       margin-top: 10px;
       padding: 8px 12px 6px;
       background: #10140e;
@@ -230,9 +277,46 @@
       line-height: 1;
       color: var(--text);
     }
+    #loading {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 30;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      height: 22px;
+      padding: 0 12px;
+      background: rgba(18, 22, 15, 0.94);
+      border-bottom: 1px solid var(--line);
+    }
+    #loading[hidden] { display: none; }
+    #loading-track {
+      flex: 1 1 auto;
+      height: 6px;
+      border-radius: 99px;
+      background: #2a3424;
+      overflow: hidden;
+    }
+    #loading-bar {
+      height: 100%;
+      width: 0;
+      background: #c5d4b8;
+    }
+    #loading-label {
+      flex: 0 0 auto;
+      color: var(--muted);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
   </style>
 </head>
 <body>
+  <div id="loading" hidden>
+    <div id="loading-track"><div id="loading-bar"></div></div>
+    <span id="loading-label">Loading</span>
+  </div>
   <main>
     <h1>Action spotting</h1>
     <div class="screen">
@@ -250,12 +334,22 @@
       <span id="count"></span>
     </div>
     <div id="timeline" class="timeline" tabindex="0" aria-label="Frame timeline">
-      <div id="scale">
-        <div id="frame-marks"></div>
-        <div id="playhead"></div>
-        <div id="markers"></div>
-        <div id="track" class="track"></div>
-        <div id="ruler"></div>
+      <div class="band">
+        <div class="band-label">ALL</div>
+        <div id="all-scale" class="all-scale" title="Whole clip">
+          <div id="all-window"></div>
+          <div id="all-bars"></div>
+          <div id="all-playhead" class="playhead"></div>
+        </div>
+      </div>
+      <div class="band">
+        <div class="band-label">VIEW</div>
+        <div id="view-scale">
+          <div id="frame-marks"></div>
+          <div id="playhead" class="playhead"></div>
+          <div id="markers"></div>
+          <div id="ruler"></div>
+        </div>
       </div>
     </div>
     <div id="confidence-bars" class="confidence-bars" aria-label="Action confidences"></div>
@@ -287,9 +381,15 @@
       goal: "#f7dc6f",
     };
 
+    const VIEW_FRAMES = 750;
+
     const frameView = document.getElementById("frame");
     const timeline = document.getElementById("timeline");
-    const scale = document.getElementById("scale");
+    const allScale = document.getElementById("all-scale");
+    const allWindow = document.getElementById("all-window");
+    const allBars = document.getElementById("all-bars");
+    const allPlayhead = document.getElementById("all-playhead");
+    const viewScale = document.getElementById("view-scale");
     const frameMarks = document.getElementById("frame-marks");
     const markers = document.getElementById("markers");
     const playhead = document.getElementById("playhead");
@@ -303,6 +403,12 @@
     let duration = 0;
     let frame = 0;
     let frameCount = 1;
+    let frameList = [0];
+    let pageIndex = -1;
+    let pageSlice = [0];
+    let viewToken = "";
+    let viewStart = 0;
+    let laidOutStart = -1;
     let confidenceRows = {};
     let confidenceShorts = [];
     let confidenceLabels = [];
@@ -315,12 +421,44 @@
       return Math.max(0, frameCount - 1);
     }
 
-    function spanFrames() {
-      return Math.max(1, frameCount);
+    function pageCount() {
+      return Math.max(1, Math.ceil(frameList.length / VIEW_FRAMES));
+    }
+
+    function applyPage(page) {
+      pageIndex = Math.min(pageCount() - 1, Math.max(0, page));
+      const start = pageIndex * VIEW_FRAMES;
+      pageSlice = frameList.slice(start, start + VIEW_FRAMES);
+      viewStart = pageSlice[0];
+    }
+
+    function viewEnd() {
+      return pageSlice[pageSlice.length - 1];
+    }
+
+    function listIndex(number) {
+      let lo = 0;
+      let hi = frameList.length - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const value = frameList[mid];
+        if (value === number) return mid;
+        if (value < number) lo = mid + 1;
+        else hi = mid - 1;
+      }
+      if (lo <= 0) return 0;
+      if (lo >= frameList.length) return frameList.length - 1;
+      const before = lo - 1;
+      return Math.abs(number - frameList[before]) <= Math.abs(frameList[lo] - number) ? before : lo;
     }
 
     function timeAt(index) {
       return index / fps;
+    }
+
+    function percentIn(index, start, end) {
+      const span = Math.max(1, end - start);
+      return Math.min(100, Math.max(0, ((index - start) / span) * 100));
     }
 
     function initials(label) {
@@ -334,22 +472,38 @@
       return String(minutes).padStart(2, "0") + ":" + String(secs).padStart(2, "0");
     }
 
+    function layoutAll() {
+      allBars.replaceChildren();
+      const end = lastFrame();
+      for (const event of events) {
+        const bar = document.createElement("i");
+        bar.className = "all-bar";
+        bar.style.left = percentIn(event.frame, 0, end) + "%";
+        bar.style.setProperty("--color", colorFor(event.label));
+        bar.title = event.label.replaceAll("_", " ") + " · frame " + event.frame;
+        allBars.appendChild(bar);
+      }
+    }
+
     function layoutMarkers() {
       const width = markers.clientWidth || 1;
-      const frames = spanFrames();
+      const start = viewStart;
+      const end = viewEnd();
       const minGap = 26;
       const laneEnds = [];
-      markers.innerHTML = "";
-      const ordered = events.slice().sort((a, b) => a.frame - b.frame);
+      markers.replaceChildren();
+      const ordered = events
+        .filter((event) => event.frame >= start && event.frame <= end)
+        .sort((a, b) => a.frame - b.frame);
       for (const event of ordered) {
-        const x = (event.frame / frames) * width;
+        const x = (percentIn(event.frame, start, end) / 100) * width;
         let lane = 0;
         while (laneEnds[lane] != null && x - laneEnds[lane] < minGap) lane += 1;
         laneEnds[lane] = x;
         const button = document.createElement("button");
         button.className = "marker";
         button.type = "button";
-        button.style.left = (event.frame / frames) * 100 + "%";
+        button.style.left = percentIn(event.frame, start, end) + "%";
         button.style.setProperty("--color", colorFor(event.label));
         button.style.setProperty("--lane", String(lane));
         button.style.height = (28 + lane * 20) * 0.7 + "px";
@@ -363,49 +517,156 @@
     }
 
     function layoutFrameMarks() {
-      frameMarks.innerHTML = "";
-      const frames = spanFrames();
-      for (let frame = 0; frame <= frames; frame += 100) {
+      frameMarks.replaceChildren();
+      ruler.replaceChildren();
+      const start = viewStart;
+      const end = viewEnd();
+      const ticks = new Set([start, end]);
+      const first = Math.ceil(start / 100) * 100;
+      for (let value = first; value <= end; value += 100) ticks.add(value);
+      for (const value of Array.from(ticks).sort((a, b) => a - b)) {
+        const left = percentIn(value, start, end) + "%";
         const mark = document.createElement("div");
         mark.className = "frame-mark";
-        mark.style.left = (frame / frames) * 100 + "%";
-        const label = document.createElement("span");
-        label.textContent = String(frame);
-        mark.appendChild(label);
+        mark.style.left = left;
         frameMarks.appendChild(mark);
-      }
-    }
-
-    function layoutRuler() {
-      ruler.innerHTML = "";
-      if (duration <= 0) return;
-      const step = duration > 60 ? 10 : 5;
-      for (let second = 0; second <= duration + 0.01; second += step) {
         const tick = document.createElement("span");
         tick.className = "tick";
-        tick.style.left = (second / duration) * 100 + "%";
-        tick.textContent = formatClock(second);
+        if (value === start) tick.classList.add("edge-start");
+        else if (value === end) tick.classList.add("edge-end");
+        tick.style.left = left;
+        tick.textContent = String(value);
         ruler.appendChild(tick);
       }
     }
 
-    const prefetched = [];
+    const fetched = new Set();
+    const failed = new Set();
+    const blobs = new Map();
+    let generation = 0;
+    let pumping = false;
 
-    function prefetch(index) {
-      if (index < 0 || index > lastFrame()) return;
-      const img = new Image();
-      img.src = "/frame/" + index + ".jpg";
-      prefetched.push(img);
-      if (prefetched.length > 8) prefetched.shift();
+    function paintLoading() {
+      const bar = document.getElementById("loading");
+      const total = pageSlice.length;
+      let done = 0;
+      for (const number of pageSlice) {
+        if (fetched.has(number) || failed.has(number)) done += 1;
+      }
+      if (!total || done >= total) {
+        bar.hidden = true;
+        return;
+      }
+      bar.hidden = false;
+      document.getElementById("loading-bar").style.width = (done / total) * 100 + "%";
+      document.getElementById("loading-label").textContent =
+        "Loading page " + (pageIndex + 1) + " · " + done + "/" + total;
     }
 
-    function showFrame(index) {
-      const clamped = Math.min(lastFrame(), Math.max(0, index));
-      frame = clamped;
-      frameView.src = "/frame/" + clamped + ".jpg";
-      prefetch(clamped + 1);
-      prefetch(clamped - 1);
+    function nearestReady(target) {
+      let best = null;
+      let bestDistance = Infinity;
+      for (const number of pageSlice) {
+        if (!fetched.has(number)) continue;
+        const distance = Math.abs(number - target);
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          best = number;
+        }
+      }
+      return best;
+    }
+
+    function releaseOtherPages() {
+      const keep = new Set(pageSlice);
+      for (const number of Array.from(blobs.keys())) {
+        if (keep.has(number)) continue;
+        URL.revokeObjectURL(blobs.get(number));
+        blobs.delete(number);
+        fetched.delete(number);
+      }
+    }
+
+    function reveal() {
+      const shown = fetched.has(frame) ? frame : nearestReady(frame);
+      const url = shown == null ? null : blobs.get(shown);
+      if (!url || frameView.dataset.shown === String(shown)) return;
+      frameView.dataset.shown = String(shown);
+      frameView.src = url;
+      if (fetched.has(frame)) releaseOtherPages();
+    }
+
+    function nextToLoad() {
+      if (!fetched.has(frame) && !failed.has(frame)) return frame;
+      let best = null;
+      let bestDistance = Infinity;
+      for (const number of pageSlice) {
+        if (fetched.has(number) || failed.has(number)) continue;
+        const distance = Math.abs(number - frame);
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          best = number;
+        }
+      }
+      return best;
+    }
+
+    async function fetchOne(number) {
+      if (blobs.has(number) || failed.has(number)) return;
+      const response = await fetch("/frame/" + number + ".jpg?v=" + encodeURIComponent(viewToken));
+      if (!response.ok) {
+        failed.add(number);
+        return;
+      }
+      const url = URL.createObjectURL(await response.blob());
+      if (blobs.has(number)) {
+        URL.revokeObjectURL(url);
+        return;
+      }
+      blobs.set(number, url);
+      fetched.add(number);
+    }
+
+    function startPump() {
+      if (pumping) return;
+      const gen = generation;
+      pumping = true;
+      const run = async () => {
+        try {
+          while (gen === generation) {
+            const number = nextToLoad();
+            if (number == null) break;
+            try {
+              await fetchOne(number);
+            } catch (error) {
+              failed.add(number);
+            }
+            if (gen !== generation) return;
+            reveal();
+            paintLoading();
+          }
+        } finally {
+          if (gen === generation) pumping = false;
+        }
+      };
+      run();
+    }
+
+    function showAt(pos) {
+      if (!frameList.length) return;
+      pos = Math.min(frameList.length - 1, Math.max(0, pos));
+      const page = Math.floor(pos / VIEW_FRAMES);
+      const changed = page !== pageIndex;
+      if (changed) {
+        generation += 1;
+        pumping = false;
+        applyPage(page);
+      }
+      frame = frameList[pos];
+      reveal();
       paint();
+      paintLoading();
+      startPump();
     }
 
     function onArrow(event) {
@@ -413,7 +674,7 @@
       event.preventDefault();
       event.stopPropagation();
       const delta = event.key === "ArrowRight" ? 1 : -1;
-      showFrame(frame + delta);
+      showAt(listIndex(frame) + delta);
     }
 
     document.addEventListener("keydown", onArrow, true);
@@ -488,8 +749,21 @@
 
     function paint() {
       const time = timeAt(frame);
-      playhead.style.left = (frame / spanFrames()) * 100 + "%";
-      now.textContent = "frame " + frame + " · " + formatClock(time) + "." + String(Math.floor((time % 1) * 1000)).padStart(3, "0");
+      const end = lastFrame();
+      if (laidOutStart !== viewStart) {
+        laidOutStart = viewStart;
+        layoutMarkers();
+        layoutFrameMarks();
+      }
+      playhead.style.left = percentIn(frame, viewStart, viewEnd()) + "%";
+      allPlayhead.style.left = percentIn(frame, 0, end) + "%";
+      allWindow.style.left = percentIn(viewStart, 0, end) + "%";
+      allWindow.style.width = Math.max(0, percentIn(viewEnd(), 0, end) - percentIn(viewStart, 0, end)) + "%";
+      now.textContent = "frame " + frame + " / " + end
+        + " · " + formatClock(time) + "." + String(Math.floor((time % 1) * 1000)).padStart(3, "0")
+        + " / " + formatClock(duration)
+        + " · page " + (pageIndex + 1) + "/" + pageCount()
+        + " · " + viewStart + "–" + viewEnd();
       paintConfidence(frame);
       const active = activeEvent();
       for (const button of markers.querySelectorAll(".marker")) {
@@ -506,39 +780,75 @@
       document.getElementById("badge-meta").textContent = "frame " + active.frame + " · " + formatClock(active.time);
     }
 
-    function frameFromPointer(clientX) {
-      const rect = scale.getBoundingClientRect();
-      const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-      return Math.min(lastFrame(), Math.round(ratio * spanFrames()));
+    function frameOnScale(element, clientX, start, end) {
+      const rect = element.getBoundingClientRect();
+      const ratio = rect.width > 0 ? (clientX - rect.left) / rect.width : 0;
+      const clamped = Math.min(1, Math.max(0, ratio));
+      return Math.min(lastFrame(), Math.max(0, Math.round(start + clamped * (end - start))));
     }
 
-    timeline.addEventListener("click", (event) => {
-      if (event.button !== 0) return;
-      showFrame(frameFromPointer(event.clientX));
+    function bindScrub(element, seek) {
+      element.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        timeline.focus();
+        event.preventDefault();
+        seek(event.clientX);
+        try {
+          element.setPointerCapture(event.pointerId);
+        } catch (error) {
+          /* The seek already ran. Capture only matters while dragging. */
+        }
+      });
+      element.addEventListener("pointermove", (event) => {
+        if (!element.hasPointerCapture(event.pointerId)) return;
+        seek(event.clientX);
+      });
+    }
+
+    bindScrub(allScale, (clientX) => {
+      showAt(listIndex(frameOnScale(allScale, clientX, 0, lastFrame())));
+    });
+    bindScrub(viewScale, (clientX) => {
+      const target = frameOnScale(viewScale, clientX, viewStart, viewEnd());
+      const origin = pageIndex * VIEW_FRAMES;
+      let best = 0;
+      let bestDistance = Infinity;
+      pageSlice.forEach((number, index) => {
+        const distance = Math.abs(number - target);
+        if (distance < bestDistance) {
+          bestDistance = distance;
+          best = index;
+        }
+      });
+      showAt(origin + best);
     });
 
     window.addEventListener("resize", () => {
-      layoutMarkers();
-      layoutFrameMarks();
+      laidOutStart = -1;
       paint();
     });
 
     fetch("/api/predictions")
       .then((response) => response.json())
       .then((payload) => {
+        viewToken = payload.view_token || "";
         fps = payload.fps || 25;
         frameCount = Math.max(1, payload.frame_count || 1);
+        frameList = payload.frame_numbers && payload.frame_numbers.length
+          ? payload.frame_numbers
+          : Array.from({ length: frameCount }, (_, index) => index);
+        pageIndex = -1;
         duration = frameCount / fps;
         events = payload.events || [];
         const table = payload.frame_confidences || {};
         confidenceRows = table.rows || {};
         confidenceShorts = table.shorts || [];
         confidenceLabels = table.labels || [];
-        count.textContent = events.length + " spotted actions";
-        layoutMarkers();
-        layoutFrameMarks();
-        layoutRuler();
-        showFrame(0);
+        const skipped = Math.max(0, frameCount - frameList.length);
+        count.textContent = events.length + " spotted actions"
+          + (skipped ? " · " + skipped + " frame numbers not saved" : "");
+        layoutAll();
+        showAt(0);
         timeline.focus();
       })
       .catch((error) => {

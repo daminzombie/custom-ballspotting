@@ -307,7 +307,12 @@ def infer_video(
     )
 
     video = VideoRecord(video_path=os.path.abspath(video_path), annotations=[])
-    if p["extract_frames"] or not os.path.exists(video.frames_path):
+    if video.has_extracted_frames() and not video.frames_are_contiguous():
+        print(
+            "Saved frames skip some frame numbers (stride extraction). "
+            "Extracting every frame for inference."
+        )
+    if p["extract_frames"] or not video.frames_are_contiguous():
         video.extract_frames(
             stride=p["stride"],
             target_width=p["frame_target_width"],
