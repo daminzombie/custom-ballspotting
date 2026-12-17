@@ -39,10 +39,11 @@
       border-radius: 10px;
       overflow: hidden;
     }
-    video {
+    #frame {
       display: block;
       width: 100%;
       max-height: calc(69vh - var(--text-line) - 64px);
+      object-fit: contain;
       background: #000;
     }
     .badge {
@@ -235,7 +236,7 @@
   <main>
     <h1>Action spotting</h1>
     <div class="screen">
-      <video id="player" src="/video" controls playsinline tabindex="-1"></video>
+      <img id="frame" alt="Current frame" />
       <div id="badge" class="badge">
         <i id="badge-swatch" class="swatch"></i>
         <div>
@@ -286,7 +287,7 @@
       goal: "#f7dc6f",
     };
 
-    const player = document.getElementById("player");
+    const frameView = document.getElementById("frame");
     const timeline = document.getElementById("timeline");
     const scale = document.getElementById("scale");
     const frameMarks = document.getElementById("frame-marks");
@@ -300,7 +301,8 @@
     let fps = 25;
     let events = [];
     let duration = 0;
-    let steppedFrame = null;
+    let frame = 0;
+    let frameCount = 1;
     let confidenceRows = {};
     let confidenceShorts = [];
     let confidenceLabels = [];
@@ -309,19 +311,16 @@
       return COLORS[label] || "#c5d4b8";
     }
 
-    function totalFrames() {
-      if (duration > 0) return Math.max(1, Math.round(duration * fps));
-      const maxFrame = events.reduce((max, event) => Math.max(max, event.frame), 1);
-      return maxFrame + 1;
+    function lastFrame() {
+      return Math.max(0, frameCount - 1);
     }
 
-    function frameAt(time) {
-      if (steppedFrame != null) return steppedFrame;
-      return Math.max(0, Math.round(time * fps));
+    function spanFrames() {
+      return Math.max(1, frameCount);
     }
 
-    function timeAt(frame) {
-      return frame / fps;
+    function timeAt(index) {
+      return index / fps;
     }
 
     function initials(label) {
@@ -337,7 +336,7 @@
 
     function layoutMarkers() {
       const width = markers.clientWidth || 1;
-      const frames = totalFrames();
+      const frames = spanFrames();
       const minGap = 26;
       const laneEnds = [];
       markers.innerHTML = "";
@@ -365,7 +364,7 @@
 
     function layoutFrameMarks() {
       frameMarks.innerHTML = "";
-      const frames = totalFrames();
+      const frames = spanFrames();
       for (let frame = 0; frame <= frames; frame += 100) {
         const mark = document.createElement("div");
         mark.className = "frame-mark";
@@ -390,12 +389,22 @@
       }
     }
 
-    function seekFrame(frame) {
-      const last = totalFrames();
-      const clamped = Math.min(last, Math.max(0, frame));
-      steppedFrame = clamped;
-      const target = Math.min(duration || timeAt(clamped), Math.max(0, timeAt(clamped)));
-      player.currentTime = target;
+    const prefetched = [];
+
+    function prefetch(index) {
+      if (index < 0 || index > lastFrame()) return;
+      const img = new Image();
+      img.src = "/frame/" + index + ".jpg";
+      prefetched.push(img);
+      if (prefetched.length > 8) prefetched.shift();
+    }
+
+    function showFrame(index) {
+      const clamped = Math.min(lastFrame(), Math.max(0, index));
+      frame = clamped;
+      frameView.src = "/frame/" + clamped + ".jpg";
+      prefetch(clamped + 1);
+      prefetch(clamped - 1);
       paint();
     }
 
@@ -403,22 +412,16 @@
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
       event.preventDefault();
       event.stopPropagation();
-      player.pause();
       const delta = event.key === "ArrowRight" ? 1 : -1;
-      seekFrame(frameAt(player.currentTime || 0) + delta);
+      showFrame(frame + delta);
     }
 
     document.addEventListener("keydown", onArrow, true);
     timeline.addEventListener("keydown", onArrow);
     timeline.addEventListener("pointerdown", () => timeline.focus());
-    player.addEventListener("focus", () => player.blur());
-    player.addEventListener("play", () => {
-      steppedFrame = null;
-    });
 
     function activeEvent() {
-      if (!events.length || !Number.isFinite(player.currentTime)) return null;
-      const frame = frameAt(player.currentTime);
+      if (!events.length) return null;
       let best = null;
       let bestDistance = Infinity;
       for (const event of events) {
@@ -484,10 +487,8 @@
     }
 
     function paint() {
-      const frame = frameAt(player.currentTime || 0);
-      const time = steppedFrame != null ? timeAt(frame) : (Number.isFinite(player.currentTime) ? player.currentTime : 0);
-      const span = duration > 0 ? duration : timeAt(totalFrames());
-      playhead.style.left = (time / span) * 100 + "%";
+      const time = timeAt(frame);
+      playhead.style.left = (frame / spanFrames()) * 100 + "%";
       now.textContent = "frame " + frame + " · " + formatClock(time) + "." + String(Math.floor((time % 1) * 1000)).padStart(3, "0");
       paintConfidence(frame);
       const active = activeEvent();
@@ -508,28 +509,14 @@
     function frameFromPointer(clientX) {
       const rect = scale.getBoundingClientRect();
       const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-      return Math.round(ratio * totalFrames());
+      return Math.min(lastFrame(), Math.round(ratio * spanFrames()));
     }
 
     timeline.addEventListener("click", (event) => {
       if (event.button !== 0) return;
-      seekFrame(frameFromPointer(event.clientX));
+      showFrame(frameFromPointer(event.clientX));
     });
 
-    player.addEventListener("loadedmetadata", () => {
-      duration = player.duration || 0;
-      layoutMarkers();
-      layoutFrameMarks();
-      layoutRuler();
-      paint();
-    });
-    player.addEventListener("timeupdate", paint);
-    player.addEventListener("seeked", () => {
-      if (steppedFrame != null && Math.abs((player.currentTime || 0) - timeAt(steppedFrame)) > 1.5 / fps) {
-        steppedFrame = null;
-      }
-      paint();
-    });
     window.addEventListener("resize", () => {
       layoutMarkers();
       layoutFrameMarks();
@@ -540,6 +527,8 @@
       .then((response) => response.json())
       .then((payload) => {
         fps = payload.fps || 25;
+        frameCount = Math.max(1, payload.frame_count || 1);
+        duration = frameCount / fps;
         events = payload.events || [];
         const table = payload.frame_confidences || {};
         confidenceRows = table.rows || {};
@@ -548,7 +537,9 @@
         count.textContent = events.length + " spotted actions";
         layoutMarkers();
         layoutFrameMarks();
-        paint();
+        layoutRuler();
+        showFrame(0);
+        timeline.focus();
       })
       .catch((error) => {
         count.textContent = "Could not load predictions";

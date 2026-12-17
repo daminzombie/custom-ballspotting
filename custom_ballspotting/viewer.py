@@ -1,4 +1,4 @@
-"""Local video player for spotted actions on a frame timeline."""
+"""Local frame viewer for spotted actions on a frame timeline."""
 
 from __future__ import annotations
 
@@ -49,8 +49,30 @@ def _page() -> bytes:
     return Path(__file__).with_name("viewer.html").read_bytes()
 
 
-def review_payload(predictions_path: str) -> tuple[dict, str]:
-    """Load a predictions JSON and the video it names."""
+def frames_dir_for(video_path: str) -> Path:
+    """Directory of ``0.jpg``, ``1.jpg``, … written beside the source video."""
+    video = Path(video_path)
+    return video.parent / f".frames_{video.name}"
+
+
+def frame_count(frames_dir: Path) -> int:
+    """Highest extracted frame index plus one. Frame files are numbered from 0."""
+    if not frames_dir.is_dir():
+        raise FileNotFoundError(
+            f"Extracted frames not found at {frames_dir}. "
+            "Run inference (it extracts every frame) before opening the viewer."
+        )
+    highest = -1
+    for path in frames_dir.glob("*.jpg"):
+        if path.stem.isdigit():
+            highest = max(highest, int(path.stem))
+    if highest < 0:
+        raise FileNotFoundError(f"No frame images in {frames_dir}")
+    return highest + 1
+
+
+def review_payload(predictions_path: str) -> tuple[dict, Path]:
+    """Load a predictions JSON and the extracted frames for its video."""
     with open(predictions_path, encoding="utf-8") as handle:
         document = json.load(handle)
     video_path = document.get("video_path")
@@ -58,6 +80,8 @@ def review_payload(predictions_path: str) -> tuple[dict, str]:
         raise FileNotFoundError(
             f"Prediction file has no readable video_path: {video_path!r}"
         )
+    frames_dir = frames_dir_for(video_path)
+    count = frame_count(frames_dir)
     fps = float(document.get("fps") or 25.0)
     events = []
     for prediction in document.get("predictions") or []:
@@ -78,10 +102,11 @@ def review_payload(predictions_path: str) -> tuple[dict, str]:
     payload = {
         "fps": fps,
         "video_path": video_path,
+        "frame_count": count,
         "events": events,
         "frame_confidences": frame_confidence_table(predictions_path),
     }
-    return payload, video_path
+    return payload, frames_dir
 
 
 def _bare_cell(text: str) -> str:
@@ -119,7 +144,7 @@ def frame_confidence_table(predictions_path: str) -> dict:
 
 def serve_predictions(predictions_path: str, port: int = 8765, open_browser: bool = True) -> None:
     """Serve the spotting viewer until the process is stopped."""
-    payload, video_path = review_payload(predictions_path)
+    payload, frames_dir = review_payload(predictions_path)
     body = json.dumps(payload).encode("utf-8")
 
     class Handler(BaseHTTPRequestHandler):
@@ -134,57 +159,35 @@ def serve_predictions(predictions_path: str, port: int = 8765, open_browser: boo
             if path == "/api/predictions":
                 self._send(200, "application/json", body)
                 return
-            if path == "/video":
-                self._send_video(video_path)
+            frame_path = self._frame_file(path)
+            if frame_path is not None:
+                self._send(200, "image/jpeg", frame_path.read_bytes(), cache=True)
                 return
             self._send(404, "text/plain; charset=utf-8", b"Not found")
 
-        def _send(self, status: int, content_type: str, data: bytes) -> None:
+        def _frame_file(self, path: str) -> Path | None:
+            prefix = "/frame/"
+            if not path.startswith(prefix) or not path.endswith(".jpg"):
+                return None
+            stem = path[len(prefix):-4]
+            if not stem.isdigit():
+                return None
+            file_path = frames_dir / f"{int(stem)}.jpg"
+            if not file_path.is_file():
+                return None
+            return file_path
+
+        def _send(self, status: int, content_type: str, data: bytes, cache: bool = False) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
+            if cache:
+                self.send_header("Cache-Control", "private, max-age=86400")
             self.end_headers()
-            self.wfile.write(data)
-
-        def _send_video(self, path: str) -> None:
-            file_size = os.path.getsize(path)
-            start, end = 0, file_size - 1
-            range_header = self.headers.get("Range")
-            status = 200
-            if range_header and range_header.startswith("bytes="):
-                spec = range_header.removeprefix("bytes=").split(",")[0].strip()
-                left, _, right = spec.partition("-")
-                if left:
-                    start = int(left)
-                if right:
-                    end = int(right)
-                if start > end or start >= file_size:
-                    self.send_response(416)
-                    self.send_header("Content-Range", f"bytes */{file_size}")
-                    self.end_headers()
-                    return
-                end = min(end, file_size - 1)
-                status = 206
-            length = end - start + 1
-            self.send_response(status)
-            self.send_header("Content-Type", "video/mp4")
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", str(length))
-            if status == 206:
-                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-            self.end_headers()
-            with open(path, "rb") as handle:
-                handle.seek(start)
-                remaining = length
-                while remaining > 0:
-                    chunk = handle.read(min(1024 * 1024, remaining))
-                    if not chunk:
-                        break
-                    try:
-                        self.wfile.write(chunk)
-                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                        return
-                    remaining -= len(chunk)
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
 
     class ViewerServer(ThreadingHTTPServer):
         allow_reuse_address = False
@@ -202,7 +205,7 @@ def serve_predictions(predictions_path: str, port: int = 8765, open_browser: boo
     server = ViewerServer(("127.0.0.1", port), Handler)
     url = f"http://127.0.0.1:{port}/"
     print(f"Action spotting viewer at {url}")
-    print(f"Video: {video_path}")
+    print(f"Frames: {frames_dir} ({payload['frame_count']})")
     print(f"Spotted actions: {len(payload['events'])}")
     if open_browser:
         webbrowser.open(url)

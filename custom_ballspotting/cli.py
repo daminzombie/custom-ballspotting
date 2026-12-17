@@ -366,7 +366,7 @@ def infer_video(config_path: str | None, **kwargs):
 @click.option("--predictions", "predictions_path", type=str, default=None)
 @click.option("--port", type=int, default=8765)
 def view(config_path: str | None, predictions_path: str | None, port: int):
-    """Play a video with spotted actions drawn on a timeline by frame number."""
+    """Step through extracted frames with spotted actions on a frame timeline."""
     from pathlib import Path
 
     from custom_ballspotting.viewer import serve_predictions
